@@ -11,7 +11,8 @@
     "moduleDetection": "force",
     "noEmit": true,
     "strict": true,
-    "types": ["node"]
+    "jsx": "react-jsx",
+    "types": ["node", "vite/client"]
   },
   "include": ["tests", "vitest.config.ts", "playwright.config.ts"]
 }

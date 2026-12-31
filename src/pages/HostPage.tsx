@@ -22,7 +22,7 @@ import {
 } from "../net/storage";
 import { HOST_ID, formatCode, type ServerMessage, type SignalPayload } from "../../shared/protocol";
 import { LINK_TEXT, ROUTE_TEXT, SIGNALING_TEXT, formatMs, stateClass } from "./format";
-import { CollectionPanel, type CollectionTake } from "../rec/CollectionPanel";
+import { CollectionPanel, collectionTakes } from "../rec/CollectionPanel";
 import { StoragePanel } from "../rec/StoragePanel";
 import { formatDuration } from "../rec/TakesPanel";
 import { deleteTrack } from "../rec/recorder";
@@ -613,22 +613,6 @@ export function HostPage() {
       </section>
     </Layout>
   );
-}
-
-// Session takes plus any take found only on disk (e.g. the list was cleared).
-function collectionTakes(
-  takes: SessionTake[],
-  own: { takeId: string; takeName: string; startedAt: number }[],
-  inbox: { manifest?: { takeId: string; takeName: string; startedAt: number } }[],
-): CollectionTake[] {
-  const result = new Map<string, CollectionTake>();
-  for (const take of takes) result.set(take.takeId, { takeId: take.takeId, name: take.name, startedAt: take.startedAt, session: take });
-  for (const manifest of [...own, ...inbox.flatMap((track) => (track.manifest ? [track.manifest] : []))]) {
-    if (!result.has(manifest.takeId)) {
-      result.set(manifest.takeId, { takeId: manifest.takeId, name: manifest.takeName, startedAt: manifest.startedAt });
-    }
-  }
-  return [...result.values()].sort((a, b) => b.startedAt - a.startedAt);
 }
 
 function recText(guest: GuestView): string {

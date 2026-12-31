@@ -28,7 +28,7 @@ async function saveResponse(response: Response, fileName: string, mime: string, 
 }
 
 // Unique names inside one archive.
-function uniqueNames(tracks: ExportTrack[]): string[] {
+export function uniqueNames(tracks: ExportTrack[]): string[] {
   const seen = new Map<string, number>();
   return tracks.map(({ manifest }) => {
     const base = trackFileName(manifest).replace(/\.wav$/, "");
