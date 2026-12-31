@@ -16,7 +16,15 @@ Browser-based, multi-device recording.
 - The host lists every take with each track's status and exports a track as WAV
   or a whole take as ZIP (WAVs plus `project.json` with timing data).
 
-Alignment and mixing are not implemented yet.
+- **Align** on a collected take lines its tracks up from their audio: it
+  estimates each track's offset and clock drift against a reference track
+  (seeded by the devices' clock data), shows confidence and warnings per track,
+  and allows manual fixes (offset, drift, nudges, polarity, include). The
+  aligned waveform view and a short preview check the result. **Aligned stems
+  ↓** exports all included tracks resampled to one project rate (44.1–96 kHz),
+  same length and start, as a ZIP with `project.json`.
+
+Mixing is not implemented yet.
 
 ## Run locally
 
@@ -57,15 +65,20 @@ page manually. This is for development only.
 ## Tests
 
 ```sh
-npm test               # unit tests (Vitest, Node)
 npx playwright install chromium   # once
+npm test               # Vitest: unit (Node) and browser (headless Chromium) projects
+npx vitest run --project unit      # only the Node tests
+npx vitest run --project browser   # only OPFS, workers, worklet, alignment worker
 npm run test:e2e       # end-to-end (Playwright, Chromium with fake mics)
+npx playwright test --project align   # only the alignment end-to-end test
 npm run test:e2e:ui    # same, in Playwright's UI mode to watch and interact
 ```
 
-The end-to-end tests start `npm run dev`, or reuse a dev server already running
-on port 5173. Each browser context acts as a separate device, so a host and
-its guests run in one browser. See D19 in `ANALYSIS.md` for the plan to add
+The end-to-end tests start their own Vite server on port 5183 (so a running
+`npm run dev` on 5173 is not touched). Each browser context acts as a separate
+device, so a host and its guests run in one browser. The `align` project plays
+a generated 120 s performance (`test-results/fixtures/performance.wav`) as
+every device's mic and checks that the exported stems line up within 5 ms. See D19 in `ANALYSIS.md` for the plan to add
 Firefox, network faults and TURN in Podman containers.
 
 ## TURN (optional)

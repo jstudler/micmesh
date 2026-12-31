@@ -1,8 +1,8 @@
 import { expect, test } from "@playwright/test";
 import type { ServerMessage } from "../../shared/protocol";
+import { E2E_ORIGIN as ORIGIN } from "./fixture";
 
 // Talks to the signaling Worker (Room Durable Object) directly over WebSockets.
-const ORIGIN = "http://localhost:5173";
 
 type Socket = { ws: WebSocket; messages: ServerMessage[]; closed: Promise<number>; next: (type: ServerMessage["type"]) => Promise<ServerMessage> };
 

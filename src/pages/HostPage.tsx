@@ -22,6 +22,7 @@ import {
 } from "../net/storage";
 import { HOST_ID, formatCode, type ServerMessage, type SignalPayload } from "../../shared/protocol";
 import { LINK_TEXT, ROUTE_TEXT, SIGNALING_TEXT, formatMs, stateClass } from "./format";
+import { clearAlignments, removeAlignment } from "../align/model";
 import { CollectionPanel, collectionTakes } from "../rec/CollectionPanel";
 import { StoragePanel } from "../rec/StoragePanel";
 import { formatDuration } from "../rec/TakesPanel";
@@ -365,6 +366,7 @@ export function HostPage() {
         receiver.forget(trackId);
       }
       updateTakes((current) => current.filter((item) => item.takeId !== takeId));
+      removeAlignment(takeId);
     })();
   };
 
@@ -606,6 +608,7 @@ export function HostPage() {
           disabled={Boolean(take || recorder.active)}
           onCleared={() => {
             receiver.clear();
+            clearAlignments();
             updateTakes(() => []);
             void recorder.refresh();
           }}

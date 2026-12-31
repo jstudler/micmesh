@@ -540,10 +540,11 @@ WebKit on Linux is not Safari. For manual testing on the Mac, run the browsers n
 
 Start with **Playwright running natively on the Mac**; add Podman only for what native runs cannot do.
 
-- `npm test` runs Vitest in Node (pure logic: CRC, transfer frames, WAV).
-- `npm run test:e2e` runs Playwright on Chromium with fake media devices. Each browser context is an independent device (own storage, own peer id), so host and guests run in one browser. Playwright starts `npm run dev` or reuses a running dev server on port 5173; `localhost` counts as a secure context, so no certificate is needed.
+- `npm test` runs Vitest with two projects: `unit` in Node (CRC, transfer frames, WAV, clock, alignment DSP and synthetic alignment scenarios) and `browser` in headless Chromium via Vitest browser mode (OPFS storage, recorder worker and worklet, transfer, alignment worker and render).
+- `npm run test:e2e` runs Playwright on Chromium with fake media devices. Each browser context is an independent device (own storage, own peer id), so host and guests run in one browser. Playwright starts its own `vite --port 5183` (not `cf dev`, which detaches its Vite child so Playwright cannot stop it); `localhost` counts as a secure context, so no certificate is needed.
+- The Playwright project `align` feeds a generated 120 s performance (irregular hits, never repeating) to Chromium as every device's mic via `--use-file-for-fake-audio-capture`. Each device opens the file at a different moment, so their tracks are shifted by a real, unknown amount.
 - `npm run test:e2e:ui` opens Playwright's UI mode: watch each step, pick locators and interact with the live browser. `page.pause()` stops a test at any line; traces of failed runs open with `npx playwright show-trace`.
-- Covered today: guest take uploaded and verified on the host with a correct WAV, several channels on one device, and a take cut off by a guest reload being recovered and collected.
+- Covered today: signaling (host token, relay, presence); joining by link and typed code, unknown codes; renaming and remote channel control, locked while recording; guest take uploaded and verified with a correct WAV; several channels per device; take numbering, ZIP export, delete and clear; host reload; a guest recording while the host is away; a take cut off by a guest reload being recovered; alignment of host and guest (auto, manual nudge and reset, aligned stem export lining up within 5 ms).
 
 Podman Compose (the layout above) becomes worthwhile for: Firefox with PulseAudio virtual mics, network faults with `tc netem`, the relayed path with a local TURN server and blocked direct traffic, and CI parity. None of these is needed for the current tests.
 
@@ -575,9 +576,19 @@ flowchart LR
 |---|---|---|
 | 0. Spikes | iOS/Android long capture, stereo, WebRTC on LAN and over internet (direct and relayed), drift measurement, capture clock behaviour, mixed sample rates, stage 1 estimate accuracy, alignment prototype, container test harness | Go/no-go on D1, D3, D5, D8, D13, D15 |
 | 1. Record and collect | Sessions, join over LAN and internet, start/stop, multiple takes, local storage, upload while recording, restore, clear cache, raw export | A full rehearsal ends with all files on the host, over both a direct and a relayed connection |
-| 2. Align | Offset and drift correction, manual fix UI, aligned stem export | Residual error under 5 ms on the test set (shared sound) |
+| 2. Align | Offset and drift correction, manual fix UI, aligned stem export | Residual error under 5 ms on the test set (shared sound). Implemented, see below |
 | 3. Mix | Rename, volume, pan, EQ, compressor, saturator, stereo bounce | 1 h, 8-track bounce completes without memory failure |
 | 4. Stretch | Lite host on phones and tablets, Ableton export, multi-room without fine alignment (adds ability to assign mics to different rooms and only fine aligns signals in the same room) | |
+
+### Phase 2 implementation notes (2026-12-31)
+
+- **Code:** `src/align/` holds the DSP (FFT, onset envelope, cross-correlation, GCC-PHAT, Theil–Sen and least squares, windowed-sinc resampler), the stage 1 clock model (`stage1.ts`), the aligner (`align.ts`), the OPFS reader, the renderer and a worker with a small request/progress protocol. `src/rec/AlignPanel.tsx` is the UI; `exportAlignedZip` in `src/rec/exporter.ts` renders stems through the worker into OPFS and zips them.
+- **Mapping:** each track has `track seconds = a + b × reference seconds`. The UI shows it as offset in ms and drift in ppm. Results (auto and manual, polarity, include, reference, project rate) are stored per take in localStorage and removed with the take.
+- **Stage 1:** a device's clock line comes from the recorder's `[frame, wall ms]` points (lower-envelope fit, since points are only ever late); the host/guest clock offset is interpolated between the clock estimates at start and stop. This gives the prior.
+- **Stage 2:** onset envelopes at 200 Hz; a coarse match of up to 120 s of the reference against the whole track (the prior wins unless a far peak is clearly stronger); then windows of 4–20 s at 50 % overlap searched ±150 ms around the prediction, each refined with GCC-PHAT on 0.5 s around its strongest onset. Inliers within 4 ms are fitted; drift is only fitted over ≥ 10 s with a standard error under 5 ppm, otherwise the prior's drift is kept. Confidence is the share of agreeing windows. Warnings: far from the clock estimate, audio and clock drift disagree by > 20 ppm, few matches. Without shared sound the prior (metadata) is used.
+- **Export:** windowed-sinc resampling (polyphase, 16 zero crossings) to the project rate, which also applies drift; all stems span the union of the aligned tracks, silence-padded.
+- **Measured:** synthetic tests (150 s, 80 ppm drift, 44.1 vs 48 kHz, noise) align under 1 ms; the browser e2e test measures residuals under 0.001 ms between exported stems.
+- **Not done:** piecewise alignment across gaps or clock jumps within a take; real-room tests with different mics and distances (the residual target still needs confirming there).
 
 ## 7. Main risks
 

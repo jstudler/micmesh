@@ -13,10 +13,16 @@ export function sine(frames: number, sampleRate: number, frequency = 440, startF
 }
 
 // Writes a finished mono track to tracks/ as the recorder would.
-export async function writeTrack(overrides: Partial<TrackManifest>, segmentFrames: number[], sampleRate = 8000) {
+export async function writeTrack(
+  overrides: Partial<TrackManifest>,
+  segmentFrames: number[],
+  sampleRate = 8000,
+  audio?: Float32Array,
+) {
   const base = makeManifest({ sampleRate, ...overrides }, segmentFrames);
   for (const segment of base.segments) {
-    const pcm = toPcm24([sine(segment.frames, sampleRate, 440, segment.startFrame)]);
+    const plane = audio ? audio.slice(segment.startFrame, segment.startFrame + segment.frames) : sine(segment.frames, sampleRate, 440, segment.startFrame);
+    const pcm = toPcm24([plane]);
     segment.crc = crc32(pcm);
     await writeFile([TRACKS_DIR, base.trackId, segmentName(segment.seq)], pcm);
   }
