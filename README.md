@@ -1,10 +1,22 @@
 # Micmesh
 
-Browser-based, multi-device recording. The current build covers: create or join
-a session (QR code, link or code), a direct WebRTC link between host and
-guests, a mic check, and synchronized Record/Stop. Every device records locally
-to a WAV file in browser storage. Uploading guest takes to the host, alignment
-and mixing are not implemented yet.
+Browser-based, multi-device recording.
+
+- A **session** has one host and any number of guests, who join by QR code,
+  link or code. Host and guests talk over a direct WebRTC link (relayed through
+  TURN when needed).
+- Each **device** (host or guest) has a name, which it or the host can change.
+- Each device has one or more **channels**. A channel is one audio input
+  (built-in mic, external interface…); add channels to record several inputs of
+  one device at once.
+- The host starts and stops **takes** on every device. Each channel records a
+  24-bit track to browser storage in ~10 s segments, which are uploaded to the
+  host while recording and verified there. Uploads resume after a lost
+  connection or a reload; takes cut off by a reload are recovered.
+- The host lists every take with each track's status and exports a track as WAV
+  or a whole take as ZIP (WAVs plus `project.json` with timing data).
+
+Alignment and mixing are not implemented yet.
 
 ## Run locally
 
@@ -33,13 +45,28 @@ npm run dev:lan
    the code).
 4. Accept the certificate warning. On iOS Safari: **Show Details** → **visit
    this website** → **Visit Website**.
-5. On the phone, tap **Allow microphone access**. The mic must be on before the
+5. On the phone, tap **Allow microphone**. A channel must be on before the
    host starts recording.
-6. On the host, press **Record**, then **Stop**. Each device lists its takes
-   with a **WAV ↓** download.
+6. On the host, press **Record**, then **Stop**. Guest tracks upload to the
+   host; the host's **Collected takes** list shows their progress and offers
+   **WAV ↓** per track and **ZIP ↓** per take.
 
 Live reload may not work on iOS with the self-signed certificate; reload the
 page manually. This is for development only.
+
+## Tests
+
+```sh
+npm test               # unit tests (Vitest, Node)
+npx playwright install chromium   # once
+npm run test:e2e       # end-to-end (Playwright, Chromium with fake mics)
+npm run test:e2e:ui    # same, in Playwright's UI mode to watch and interact
+```
+
+The end-to-end tests start `npm run dev`, or reuse a dev server already running
+on port 5173. Each browser context acts as a separate device, so a host and
+its guests run in one browser. See D19 in `ANALYSIS.md` for the plan to add
+Firefox, network faults and TURN in Podman containers.
 
 ## TURN (optional)
 

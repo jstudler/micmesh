@@ -1,8 +1,25 @@
-// Dedicated worker: writes captured audio to the origin private file system
-// (OPFS) with a synchronous access handle, so data lands on disk continuously
-// and survives the page being closed mid-take (header sizes are patched on stop).
-import { TAKES_DIR, WAV_HEADER_BYTES, type MarkKind, type MarkMessage, type StartMessage, type TakeMark, type TakeMeta, type TimingPoint, type WorkerEvent } from "./types";
-import { toPcm24, wavHeader } from "./wav";
+// Dedicated worker: writes one channel's captured audio to the origin private
+// file system (OPFS) as segment files, using synchronous access handles, so
+// data lands on disk continuously and survives the page closing mid-take.
+// It holds a Web Lock for the track while recording, which tells other pages
+// that the track is still live (see finalizeStaleTracks).
+import { crc32 } from "../store/crc32";
+import {
+  MANIFEST_FILE,
+  SEGMENT_SECONDS,
+  TRACKS_DIR,
+  segmentName,
+  trackLockName,
+  type MarkKind,
+  type MarkMessage,
+  type SegmentInfo,
+  type StartMessage,
+  type TakeMark,
+  type TimingPoint,
+  type TrackManifest,
+  type WorkerEvent,
+} from "./types";
+import { toPcm24 } from "./wav";
 
 type SyncHandle = {
   write(buffer: Uint8Array, options?: { at: number }): number;
@@ -17,12 +34,14 @@ type AudioMessage =
   | { type: "data"; planes: Float32Array[]; frame: number; gaps: number }
   | { type: "end"; gaps: number };
 
+type OpenSegment = { seq: number; handle: SyncHandle; startFrame: number; frames: number; bytes: number; crc: number };
+
 const scope = self as unknown as {
   postMessage(message: WorkerEvent): void;
   onmessage: ((event: MessageEvent<StartMessage | MarkMessage>) => void) | null;
 };
 
-const FLUSH_EVERY_MS = 5000;
+const FLUSH_EVERY_MS = 2000;
 const PROGRESS_EVERY_MS = 500;
 
 const wallNow = () => performance.timeOrigin + performance.now();
@@ -30,6 +49,18 @@ const wallNow = () => performance.timeOrigin + performance.now();
 async function openSync(dir: FileSystemDirectoryHandle, name: string): Promise<SyncHandle> {
   const file = (await dir.getFileHandle(name, { create: true })) as SyncFileHandle;
   return file.createSyncAccessHandle();
+}
+
+// Hold the lock until `released` settles; resolves once it is held.
+function holdLock(name: string, released: Promise<unknown>): Promise<void> {
+  const locks = (navigator as Navigator & { locks?: LockManager }).locks;
+  if (!locks) return Promise.resolve();
+  return new Promise((resolve) => {
+    void locks.request(name, () => {
+      resolve();
+      return released;
+    });
+  });
 }
 
 let onMark: ((kind: MarkKind) => void) | undefined;
@@ -40,81 +71,127 @@ scope.onmessage = async (event) => {
     return;
   }
   if (event.data.type !== "start") return;
-  const { port, meta: base } = event.data;
+  const { port, base } = event.data;
+  let releaseLock: () => void = () => undefined;
   try {
+    await holdLock(trackLockName(base.trackId), new Promise<void>((resolve) => (releaseLock = resolve)));
     const root = await navigator.storage.getDirectory();
-    const dir = await root.getDirectoryHandle(TAKES_DIR, { create: true });
-    const wav = await openSync(dir, `${base.fileId}.wav`);
-    wav.truncate(0);
+    const tracks = await root.getDirectoryHandle(TRACKS_DIR, { create: true });
+    const dir = await tracks.getDirectoryHandle(base.trackId, { create: true });
 
-    let channels = 1;
-    let sampleRate = 48_000;
-    let frames = 0;
-    let gaps = 0;
-    let offset = WAV_HEADER_BYTES;
+    const timing: TimingPoint[] = [];
+    const marks: TakeMark[] = [];
+    const segments: SegmentInfo[] = [];
+    const manifest: TrackManifest = {
+      v: 1,
+      ...base,
+      format: "pcm-s24le",
+      sampleRate: 48_000,
+      channels: 1,
+      segments,
+      frames: 0,
+      bytes: 0,
+      state: "recording",
+      startedAt: wallNow(),
+      gaps: 0,
+      timing,
+      marks,
+    };
+
+    const writeManifest = async () => {
+      const handle = await openSync(dir, MANIFEST_FILE);
+      try {
+        handle.truncate(0);
+        handle.write(new TextEncoder().encode(JSON.stringify(manifest)), { at: 0 });
+        handle.flush();
+      } finally {
+        handle.close();
+      }
+    };
+
+    let segment: OpenSegment | undefined;
+    let segmentFrames = SEGMENT_SECONDS * manifest.sampleRate;
     let lastFlush = wallNow();
     let lastProgress = 0;
     let nextTimingFrame = 0;
-    const timing: TimingPoint[] = [];
-    const marks: TakeMark[] = [];
-    onMark = (kind) => marks.push([frames, kind, wallNow()]);
-    const startedAt = wallNow();
+    // Audio messages are handled one at a time; awaits inside must not interleave.
+    let chain = Promise.resolve();
 
-    wav.write(wavHeader(sampleRate, channels, 0), { at: 0 });
-    scope.postMessage({ type: "started" });
+    const closeSegment = async () => {
+      const open = segment;
+      if (!open) return;
+      segment = undefined;
+      open.handle.flush();
+      open.handle.close();
+      if (open.frames === 0) {
+        await dir.removeEntry(segmentName(open.seq)).catch(() => undefined);
+        return;
+      }
+      segments.push({ seq: open.seq, startFrame: open.startFrame, frames: open.frames, bytes: open.bytes, crc: open.crc });
+      await writeManifest();
+      scope.postMessage({ type: "segment", seq: open.seq });
+    };
 
-    port.onmessage = async (message: MessageEvent<AudioMessage>) => {
-      const data = message.data;
+    const handle = async (data: AudioMessage) => {
       if (data.type === "format") {
-        channels = data.channels;
-        sampleRate = data.sampleRate;
-        wav.write(wavHeader(sampleRate, channels, 0), { at: 0 });
+        manifest.channels = data.channels;
+        manifest.sampleRate = data.sampleRate;
+        segmentFrames = SEGMENT_SECONDS * data.sampleRate;
+        await writeManifest();
       } else if (data.type === "data") {
         const now = wallNow();
-        if (frames >= nextTimingFrame) {
-          timing.push([frames, now]);
-          nextTimingFrame = frames + sampleRate;
+        if (manifest.frames >= nextTimingFrame) {
+          timing.push([manifest.frames, now]);
+          nextTimingFrame = manifest.frames + manifest.sampleRate;
         }
-        offset += wav.write(toPcm24(data.planes), { at: offset });
-        frames += data.planes[0].length;
-        gaps = data.gaps;
-        if (now - lastFlush > FLUSH_EVERY_MS) {
-          // Keeps the header roughly current so a crashed take stays playable.
-          wav.write(wavHeader(sampleRate, channels, frames), { at: 0 });
-          wav.flush();
+        if (!segment) {
+          const seq = segments.length;
+          segment = { seq, handle: await openSync(dir, segmentName(seq)), startFrame: manifest.frames, frames: 0, bytes: 0, crc: 0 };
+          segment.handle.truncate(0);
+        }
+        const pcm = toPcm24(data.planes);
+        segment.bytes += segment.handle.write(pcm, { at: segment.bytes });
+        segment.crc = crc32(pcm, segment.crc);
+        segment.frames += data.planes[0].length;
+        manifest.frames += data.planes[0].length;
+        manifest.bytes += pcm.length;
+        manifest.gaps = data.gaps;
+        if (segment.frames >= segmentFrames) {
+          await closeSegment();
+        } else if (now - lastFlush > FLUSH_EVERY_MS) {
+          segment.handle.flush();
           lastFlush = now;
         }
         if (now - lastProgress > PROGRESS_EVERY_MS) {
-          scope.postMessage({ type: "progress", frames, sampleRate });
+          scope.postMessage({ type: "progress", frames: manifest.frames, sampleRate: manifest.sampleRate });
           lastProgress = now;
         }
       } else if (data.type === "end") {
-        gaps = data.gaps;
-        timing.push([frames, wallNow()]);
-        wav.write(wavHeader(sampleRate, channels, frames), { at: 0 });
-        wav.flush();
-        wav.close();
-        const meta: TakeMeta = {
-          ...base,
-          sampleRate,
-          channels,
-          frames,
-          bytes: offset,
-          startedAt,
-          stoppedAt: wallNow(),
-          gaps,
-          timing,
-          marks,
-        };
-        const json = await openSync(dir, `${base.fileId}.json`);
-        json.truncate(0);
-        json.write(new TextEncoder().encode(JSON.stringify(meta)), { at: 0 });
-        json.flush();
-        json.close();
-        scope.postMessage({ type: "done", meta });
+        manifest.gaps = data.gaps;
+        timing.push([manifest.frames, wallNow()]);
+        await closeSegment();
+        manifest.state = "complete";
+        manifest.stoppedAt = wallNow();
+        await writeManifest();
+        scope.postMessage({ type: "done", manifest });
+        releaseLock();
       }
     };
+
+    onMark = (kind) => marks.push([manifest.frames, kind, wallNow()]);
+    port.onmessage = (message: MessageEvent<AudioMessage>) => {
+      chain = chain.then(() => handle(message.data)).catch((error: unknown) => {
+        releaseLock();
+        scope.postMessage({
+          type: "error",
+          message: error instanceof Error ? `Could not write to on-device storage: ${error.message}` : "Could not write to on-device storage.",
+        });
+      });
+    };
+    await writeManifest();
+    scope.postMessage({ type: "started" });
   } catch (error) {
+    releaseLock();
     scope.postMessage({
       type: "error",
       message:

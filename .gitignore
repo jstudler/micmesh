@@ -9,3 +9,5 @@ dist/
 .env
 .env.*
 .cloudflare/
+test-results/
+playwright-report/

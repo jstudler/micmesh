@@ -1,39 +1,46 @@
-import type { InputDevice, MicStatus } from "../mic/useMicrophone";
+import type { ChannelCommand, DeviceInputs } from "../audio/channels";
 
-// A guest's microphone state as shown (and controlled) on the host.
-export type MicInfo = {
-  status: MicStatus;
+export type RecState = {
+  state: "recording" | "stopped" | "error";
+  takeId?: string;
+  frames?: number;
   sampleRate?: number;
-  channels?: number;
-  deviceId?: string;
-  devices: InputDevice[];
-  // Audio is suspended until someone taps the guest's screen.
-  blocked?: boolean;
-  muted?: boolean;
+  // Number of channels being recorded.
+  tracks?: number;
   message?: string;
-  // The guest is recording, so it ignores mic changes.
-  locked?: boolean;
+};
+
+// What the host knows about one track it is collecting (reply to "have?").
+export type HaveReply = {
+  t: "have";
+  trackId: string;
+  // Segment file name → size held.
+  files: Record<string, number>;
+  // Segment count and state of the manifest the host holds, if any.
+  segments?: number;
+  state?: string;
+  complete: boolean;
 };
 
 // Messages on the host <-> guest data channels.
 export type ChannelMessage =
   | { t: "ping"; id: number; t0: number }
   | { t: "pong"; id: number; t0: number; tg: number }
-  | ({ t: "info" } & MicInfo)
-  // Peak levels per channel (linear 0..1), sent ~16×/s on the lossy channel.
-  | { t: "lv"; p: number[] }
-  | { t: "mic"; action: "select"; deviceId: string }
-  | { t: "mic"; action: "on" | "off" }
+  // The guest's channels and inputs.
+  | ({ t: "info" } & DeviceInputs)
+  // Peak levels per channel id (linear 0..1), sent ~16×/s on the lossy channel.
+  | { t: "lv"; c: Record<string, number[]> }
+  // Host → guest: change a channel, or the device name.
+  | { t: "ch"; cmd: ChannelCommand }
+  | { t: "rename"; name: string }
   | { t: "rec"; action: "start"; takeId: string; name: string }
   | { t: "rec"; action: "stop"; takeId: string }
-  | {
-      t: "rec-state";
-      state: "recording" | "stopped" | "error";
-      takeId?: string;
-      frames?: number;
-      sampleRate?: number;
-      message?: string;
-    };
+  | ({ t: "rec-state" } & RecState)
+  // Upload: guest asks what the host has, sends files on the binary channel,
+  // and the host acknowledges each verified file.
+  | { t: "have?"; trackId: string }
+  | HaveReply
+  | { t: "got"; trackId: string; name: string; ok: boolean; complete?: boolean; error?: string };
 
 export function isChannelMessage(value: unknown): value is ChannelMessage {
   return typeof value === "object" && value !== null && typeof (value as { t?: unknown }).t === "string";

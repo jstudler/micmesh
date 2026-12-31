@@ -1,9 +1,29 @@
 import workletUrl from "./capture.worklet.ts?worker&url";
 import RecorderWorker from "./recorder.worker.ts?worker";
-import { resumeWithin } from "../mic/useMicrophone";
-import { TAKES_DIR, type MarkKind, type MarkMessage, type StartMessage, type TakeMeta, type WorkerEvent } from "./types";
+import { resumeWithin } from "../audio/context";
+import { crc32 } from "../store/crc32";
+import { directory, entries, isStorageSupported, readFile, removePath } from "../store/opfs";
+import { writeFile } from "../store/writer";
+import {
+  BYTES_PER_SAMPLE,
+  MANIFEST_FILE,
+  TRACKS_DIR,
+  segmentName,
+  trackLockName,
+  type MarkKind,
+  type MarkMessage,
+  type SegmentInfo,
+  type StartMessage,
+  type TrackBase,
+  type TrackManifest,
+  type TrackRoot,
+  type WorkerEvent,
+} from "./types";
+import { wavHeader } from "./wav";
 
 const loadedContexts = new WeakSet<BaseAudioContext>();
+// Tracks recorded by this page; used when the Web Locks API is unavailable.
+const activeTracks = new Set<string>();
 
 async function ensureWorklet(context: AudioContext) {
   if (loadedContexts.has(context)) return;
@@ -13,32 +33,26 @@ async function ensureWorklet(context: AudioContext) {
 
 export type RecordingOptions = {
   context: AudioContext;
-  // The mic hook's input bus; it stays connected while the mic is swapped or recovered.
+  // The channel's input bus; it stays connected while the mic is swapped or recovered.
   input: AudioNode;
-  trackSampleRate?: number;
-  takeId: string;
-  name: string;
-  deviceLabel: string;
-  micLabel?: string;
+  base: Omit<TrackBase, "userAgent">;
   onProgress: (frames: number, sampleRate: number) => void;
+  onSegment: (trackId: string, seq: number) => void;
 };
 
 export type ActiveRecording = {
-  takeId: string;
+  trackId: string;
+  channelId: string;
   mark: (kind: MarkKind) => void;
-  stop: () => Promise<TakeMeta>;
+  stop: () => Promise<TrackManifest>;
 };
 
 export function isRecordingSupported(): boolean {
-  return (
-    typeof AudioWorkletNode !== "undefined" &&
-    typeof Worker !== "undefined" &&
-    typeof navigator.storage?.getDirectory === "function"
-  );
+  return typeof AudioWorkletNode !== "undefined" && isStorageSupported();
 }
 
 export async function startRecording(options: RecordingOptions): Promise<ActiveRecording> {
-  const { context, input } = options;
+  const { context, input, base } = options;
   if (!isRecordingSupported()) throw new Error("This browser cannot record to on-device storage.");
   await ensureWorklet(context);
   if (!(await resumeWithin(context))) {
@@ -47,7 +61,7 @@ export async function startRecording(options: RecordingOptions): Promise<ActiveR
 
   const worker = new RecorderWorker();
   const pipe = new MessageChannel();
-  let finish: ((meta: TakeMeta) => void) | undefined;
+  let finish: ((manifest: TrackManifest) => void) | undefined;
   let fail: ((error: Error) => void) | undefined;
 
   const started = new Promise<void>((resolve, reject) => {
@@ -55,7 +69,8 @@ export async function startRecording(options: RecordingOptions): Promise<ActiveR
       const message = event.data;
       if (message.type === "started") resolve();
       else if (message.type === "progress") options.onProgress(message.frames, message.sampleRate);
-      else if (message.type === "done") finish?.(message.meta);
+      else if (message.type === "segment") options.onSegment(base.trackId, message.seq);
+      else if (message.type === "done") finish?.(message.manifest);
       else if (message.type === "error") {
         const error = new Error(message.message);
         reject(error);
@@ -69,19 +84,7 @@ export async function startRecording(options: RecordingOptions): Promise<ActiveR
     };
   });
 
-  const start: StartMessage = {
-    type: "start",
-    port: pipe.port2,
-    meta: {
-      takeId: options.takeId,
-      fileId: `${options.takeId}.${crypto.randomUUID().slice(0, 8)}`,
-      name: options.name,
-      deviceLabel: options.deviceLabel,
-      micLabel: options.micLabel,
-      trackSampleRate: options.trackSampleRate,
-      userAgent: navigator.userAgent,
-    },
-  };
+  const start: StartMessage = { type: "start", port: pipe.port2, base: { ...base, userAgent: navigator.userAgent } };
   worker.postMessage(start, [pipe.port2]);
   try {
     await started;
@@ -89,6 +92,7 @@ export async function startRecording(options: RecordingOptions): Promise<ActiveR
     worker.terminate();
     throw error;
   }
+  activeTracks.add(base.trackId);
 
   // "max" lets the node take the source's real channel count (mono or stereo).
   const node = new AudioWorkletNode(context, "micmesh-capture", {
@@ -102,12 +106,13 @@ export async function startRecording(options: RecordingOptions): Promise<ActiveR
   input.connect(node).connect(silent).connect(context.destination);
   node.port.postMessage({ type: "port", port: pipe.port1 }, [pipe.port1]);
 
-  let stopping: Promise<TakeMeta> | undefined;
+  let stopping: Promise<TrackManifest> | undefined;
   return {
-    takeId: options.takeId,
+    trackId: base.trackId,
+    channelId: base.channelId,
     mark: (kind) => worker.postMessage({ type: "mark", kind } satisfies MarkMessage),
     stop: () => {
-      stopping ??= new Promise<TakeMeta>((resolve, reject) => {
+      stopping ??= new Promise<TrackManifest>((resolve, reject) => {
         finish = resolve;
         fail = reject;
         node.port.postMessage({ type: "stop" });
@@ -120,56 +125,125 @@ export async function startRecording(options: RecordingOptions): Promise<ActiveR
         node.disconnect();
         silent.disconnect();
         worker.terminate();
+        activeTracks.delete(base.trackId);
       });
       return stopping;
     },
   };
 }
 
-async function takesDir(): Promise<FileSystemDirectoryHandle> {
-  const root = await navigator.storage.getDirectory();
-  return root.getDirectoryHandle(TAKES_DIR, { create: true });
-}
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-type IterableDir = FileSystemDirectoryHandle & {
-  values(): AsyncIterable<FileSystemHandle>;
-};
-
-export async function listTakes(): Promise<TakeMeta[]> {
-  if (!isRecordingSupported()) return [];
-  const dir = (await takesDir()) as IterableDir;
-  const takes: TakeMeta[] = [];
-  for await (const entry of dir.values()) {
-    if (entry.kind !== "file" || !entry.name.endsWith(".json")) continue;
+// The recorder rewrites the manifest every segment; a read can hit its lock
+// or a half-written file, so retry briefly.
+export async function readManifest(root: TrackRoot, trackId: string): Promise<TrackManifest | undefined> {
+  const dir = await directory([root, trackId]);
+  if (!dir) return undefined;
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      const file = await (entry as FileSystemFileHandle).getFile();
-      const meta = JSON.parse(await file.text()) as TakeMeta;
-      takes.push({ ...meta, fileId: meta.fileId ?? entry.name.slice(0, -".json".length) });
+      const file = await readFile(dir, MANIFEST_FILE);
+      if (!file) return undefined;
+      const manifest = JSON.parse(await file.text()) as TrackManifest;
+      if (manifest.v === 1 && manifest.trackId === trackId) return manifest;
+      return undefined;
     } catch {
-      // Skip unreadable metadata.
+      await sleep(100 * (attempt + 1));
     }
   }
-  return takes.sort((a, b) => b.startedAt - a.startedAt);
+  return undefined;
 }
 
-export async function takeFile(fileId: string): Promise<File> {
-  const dir = await takesDir();
-  return (await dir.getFileHandle(`${fileId}.wav`)).getFile();
-}
-
-export async function deleteTake(fileId: string): Promise<void> {
-  const dir = await takesDir();
-  for (const name of [`${fileId}.wav`, `${fileId}.json`]) {
-    await dir.removeEntry(name).catch(() => undefined);
+export async function listTracks(root: TrackRoot): Promise<TrackManifest[]> {
+  if (!isStorageSupported()) return [];
+  const dir = await directory([root]);
+  if (!dir) return [];
+  const tracks: TrackManifest[] = [];
+  for (const entry of await entries(dir)) {
+    if (entry.kind !== "directory") continue;
+    const manifest = await readManifest(root, entry.name);
+    if (manifest) tracks.push(manifest);
   }
+  return tracks.sort((a, b) => b.startedAt - a.startedAt || a.trackId.localeCompare(b.trackId));
 }
 
-export async function downloadTake(take: TakeMeta): Promise<void> {
-  const file = await takeFile(take.fileId);
-  const url = URL.createObjectURL(file);
+export function saveManifest(root: TrackRoot, manifest: TrackManifest): Promise<void> {
+  return writeFile([root, manifest.trackId, MANIFEST_FILE], JSON.stringify(manifest));
+}
+
+export function deleteTrack(root: TrackRoot, trackId: string): Promise<void> {
+  return removePath([root, trackId]);
+}
+
+async function isLive(trackId: string): Promise<boolean> {
+  if (activeTracks.has(trackId)) return true;
+  const locks = (navigator as Navigator & { locks?: LockManager }).locks;
+  if (!locks) return false;
+  return locks.request(trackLockName(trackId), { ifAvailable: true }, (lock) => lock === null);
+}
+
+// A track still marked "recording" with no live recorder was cut off by a
+// reload or crash. Close it at the last whole frame on disk.
+export async function finalizeStaleTracks(): Promise<TrackManifest[]> {
+  const finalized: TrackManifest[] = [];
+  for (const manifest of await listTracks(TRACKS_DIR)) {
+    if (manifest.state !== "recording" || (await isLive(manifest.trackId))) continue;
+    const dir = await directory([TRACKS_DIR, manifest.trackId]);
+    if (!dir) continue;
+    const blockAlign = manifest.channels * BYTES_PER_SAMPLE;
+    const segments: SegmentInfo[] = [...manifest.segments];
+    let startFrame = segments.reduce((sum, segment) => sum + segment.frames, 0);
+    for (let seq = segments.length; ; seq++) {
+      const file = await readFile(dir, segmentName(seq));
+      if (!file) break;
+      const bytes = file.size - (file.size % blockAlign);
+      if (bytes === 0) break;
+      const data = new Uint8Array(await file.slice(0, bytes).arrayBuffer());
+      const frames = bytes / blockAlign;
+      segments.push({ seq, startFrame, frames, bytes, crc: crc32(data) });
+      startFrame += frames;
+    }
+    const last = manifest.timing[manifest.timing.length - 1];
+    const next: TrackManifest = {
+      ...manifest,
+      segments,
+      frames: startFrame,
+      bytes: segments.reduce((sum, segment) => sum + segment.bytes, 0),
+      state: "interrupted",
+      stoppedAt: last ? last[1] : manifest.startedAt,
+    };
+    await saveManifest(TRACKS_DIR, next);
+    finalized.push(next);
+  }
+  return finalized;
+}
+
+// A WAV file assembled lazily from the segment files (nothing is loaded into
+// memory). Missing segments become silence so the timeline stays intact.
+export async function trackWav(root: TrackRoot, manifest: TrackManifest): Promise<Blob> {
+  const dir = await directory([root, manifest.trackId]);
+  const parts: BlobPart[] = [];
+  let frames = 0;
+  for (const segment of manifest.segments) {
+    const file = dir ? await readFile(dir, segmentName(segment.seq)) : undefined;
+    parts.push(file && file.size >= segment.bytes ? file.slice(0, segment.bytes) : new Uint8Array(segment.bytes));
+    frames += segment.frames;
+  }
+  return new Blob([wavHeader(manifest.sampleRate, manifest.channels, frames) as BlobPart, ...parts], { type: "audio/wav" });
+}
+
+export function safeFileName(name: string): string {
+  return name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").trim() || "untitled";
+}
+
+export function trackFileName(manifest: TrackManifest): string {
+  return safeFileName(`${manifest.takeName} - ${manifest.deviceName} - ${manifest.channelName}.wav`);
+}
+
+export function downloadBlob(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `${take.name} - ${take.deviceLabel}.wav`.replace(/[\\/:*?"<>|]/g, "_");
+  link.download = fileName;
   document.body.append(link);
   link.click();
   link.remove();

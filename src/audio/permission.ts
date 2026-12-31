@@ -1,20 +1,33 @@
-const PREFS_KEY = "micmesh.mic";
+const PREFS_KEY = "micmesh.channels";
+const LEGACY_PREFS_KEY = "micmesh.mic";
 
-// Whether the user last left the mic on, and which input, so a reload can
-// reopen it without asking again.
-export type MicPrefs = { on: boolean; deviceId?: string };
+// Each channel's name, input and whether the user last left it on, so a
+// reload can reopen it without asking again.
+export type ChannelPrefs = { id: string; name: string; deviceId?: string; on: boolean };
 
-export function loadMicPrefs(): MicPrefs {
+export function loadChannelPrefs(): ChannelPrefs[] {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
-    const prefs = raw ? (JSON.parse(raw) as Partial<MicPrefs>) : {};
-    return { on: prefs.on === true, deviceId: typeof prefs.deviceId === "string" ? prefs.deviceId : undefined };
+    if (raw) {
+      const list = JSON.parse(raw) as Partial<ChannelPrefs>[];
+      const valid = list.filter((item): item is ChannelPrefs => typeof item.id === "string" && typeof item.name === "string");
+      if (valid.length) return valid.map((item) => ({ ...item, on: item.on === true }));
+    }
+    const legacy = JSON.parse(localStorage.getItem(LEGACY_PREFS_KEY) ?? "{}") as { on?: unknown; deviceId?: unknown };
+    return [
+      {
+        id: "ch1",
+        name: "Channel 1",
+        deviceId: typeof legacy.deviceId === "string" ? legacy.deviceId : undefined,
+        on: legacy.on === true,
+      },
+    ];
   } catch {
-    return { on: false };
+    return [{ id: "ch1", name: "Channel 1", on: false }];
   }
 }
 
-export function saveMicPrefs(prefs: MicPrefs) {
+export function saveChannelPrefs(prefs: ChannelPrefs[]) {
   try {
     localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
   } catch {

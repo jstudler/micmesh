@@ -1,6 +1,15 @@
 # micmesh: analysis and decision points
 
-Status: implementation started. Built so far: mic check, signaling Worker (one Durable Object per room), join by QR code, link or code, a WebRTC data channel with round-trip and clock-offset readings, and host-controlled Record/Stop with local 24-bit WAV capture to OPFS (worklet → worker) and a per-take timing log, a remembered mic on/off state that reopens silently when the browser still holds the permission, automatic mic recovery that keeps the take running (silence plus interruption marks), a screen wake lock on guests, and a host input list with live levels for every device and remote source selection. Verified on desktop Chrome with two tabs. Not yet verified: long takes and screen lock on iOS (D3), guest-to-host upload, alignment (D8) and drift (D15). Research date: 2026-12-29. Updated: 2026-12-31.
+Status: Phase 1 (record and collect) implemented, except FLAC. Built so far: mic check, signaling Worker (one Durable Object per room), join by QR code, link or code, a WebRTC link with round-trip and clock-offset readings, host-controlled Record/Stop, several channels per device, each recording 24-bit PCM in ~10 s segments to OPFS (worklet → worker) with a timing log, upload of closed segments to the host while recording over a binary data channel with CRC check and acknowledgement, resume after reconnect or reload, recovery of takes cut off by a reload or crash, a host collection view with per-track status, WAV and per-take ZIP export (with `project.json` including clock estimates), storage usage, persistence and clear-all. Automated: Vitest unit tests and Playwright end-to-end tests on Chromium (host + guest in one browser). Not yet verified: long takes and screen lock on iOS (D3), multiple channels on phones, transfer on Safari and Firefox, the relayed (TURN) path, alignment (D8) and drift (D15). Research date: 2026-12-29. Updated: 2026-12-31.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| **Session** | One recording session with one host and any number of guests. Has a join code. |
+| **Device** | A browser taking part in a session: the host or a guest. Has a name (for example “Peter’s iPhone”) that the device or the host can change. |
+| **Channel** | One audio input of a device. Every device has one by default and can add more, each using a different audio interface (built-in mic, external interface…). Choosing a specific input number of a multi-input interface is a stretch goal. |
+| **Take** | One start/stop on the host. Every recording channel of every device produces one **track** per take. |
 
 ## 1. Summary
 
@@ -13,7 +22,7 @@ Confirmed decisions:
 | Hosting | Public HTTPS static app plus a small signaling service. Audio goes peer-to-peer where possible. |
 | Network | Same LAN and over the internet, both in the first release (D13). No local server; native apps may be looked at later |
 | Use case | Talk and music, all devices in the same room. Multi-room is a stretch feature (D13) |
-| Testing | Automated in containers on a local Podman machine; real devices fully manual, after publishing to Cloudflare (D19) |
+| Testing | Vitest and Playwright natively first; containers on the local Podman machine for Firefox, network faults and TURN. Real devices fully manual, after publishing to Cloudflare (D19) |
 | UI framework | React (D11) |
 | Bluetooth | No Bluetooth link between devices (D16) |
 | Recording devices | iOS/iPadOS Safari, Android Chrome, desktop browsers |
@@ -119,6 +128,8 @@ If background recording is a hard requirement, a browser app cannot meet it.
 - The UI lists sessions with their size and deletes them individually or all at once.
 - On iOS, a Home Screen web app has separate storage from Safari. Do not ask clients to install mid-session.
 
+**Implemented (Phase 1):** audio and its manifest both live in OPFS (`tracks/<trackId>/` for own recordings, `inbox/<trackId>/` for tracks received by the host). Each manifest is JSON next to its segments, so no IndexedDB is needed yet. The host keeps its list of takes per session in `localStorage`. Usage, quota and persistence are shown; "Keep recordings" calls `persist()`; "Clear all recordings" wipes OPFS. Confirmed tracks are kept on the device until the user deletes them.
+
 **Recommendation for the host:** support every desktop browser (D17). Suggest Chrome or Edge for large sessions because they can export directly to a folder. Phones and tablets are first-class recorders.
 
 ### D5. Signaling, joining and connectivity
@@ -178,6 +189,14 @@ Raw 24-bit mono from 8 devices is about 1.2 MB/s, and FLAC lowers that. This is 
 **Spike:** check that uploading during capture causes no dropped audio or excessive heat on phones.
 
 Fallback: the device exports a file and the host imports it manually.
+
+**Implemented (Phase 1, raw PCM, FLAC deferred):**
+
+- Segments are raw 24-bit little-endian PCM files of about 10 s, listed with frame range, size and CRC32 in the track's manifest before they are offered for upload.
+- A third data channel (`files`, reliable and ordered) carries binary frames: a small JSON header (track, file, offset, total size, CRC) and up to 16 KB of payload, sent with `bufferedAmount` backpressure.
+- The guest asks the host what it holds (`have?`), sends each missing segment and waits for `got` (CRC verified and written), then sends the manifest whenever its segment count or state changed. Passes run on link open, after each closed segment, and every 5 s, so reconnects and reloads resume where they stopped.
+- The host only accepts files whose manifest names the sending device and the current session, with safe names and at most 16 MB per file. A track is complete when its final manifest is present and every listed segment is stored at the right size. The guest then marks its copy confirmed.
+- A take cut off by a reload or crash is closed at the last whole frame on disk (state `interrupted`) and uploaded like any other.
 
 ### D8. Alignment algorithm
 
@@ -516,6 +535,17 @@ podman compose
 - Check that no samples are lost or repeated, using a file with a countable pattern.
 
 WebKit on Linux is not Safari. For manual testing on the Mac, run the browsers natively to use real mics. Phones need the app over trusted HTTPS, for example a preview deployment.
+
+#### Current setup and recommendation (2026-12-31)
+
+Start with **Playwright running natively on the Mac**; add Podman only for what native runs cannot do.
+
+- `npm test` runs Vitest in Node (pure logic: CRC, transfer frames, WAV).
+- `npm run test:e2e` runs Playwright on Chromium with fake media devices. Each browser context is an independent device (own storage, own peer id), so host and guests run in one browser. Playwright starts `npm run dev` or reuses a running dev server on port 5173; `localhost` counts as a secure context, so no certificate is needed.
+- `npm run test:e2e:ui` opens Playwright's UI mode: watch each step, pick locators and interact with the live browser. `page.pause()` stops a test at any line; traces of failed runs open with `npx playwright show-trace`.
+- Covered today: guest take uploaded and verified on the host with a correct WAV, several channels on one device, and a take cut off by a guest reload being recovered and collected.
+
+Podman Compose (the layout above) becomes worthwhile for: Firefox with PulseAudio virtual mics, network faults with `tc netem`, the relayed path with a local TURN server and blocked direct traffic, and CI parity. None of these is needed for the current tests.
 
 ## 5. Proposed architecture
 

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Layout } from "../Layout";
-import { MicPanel, MicStatusPill } from "../mic/MicPanel";
-import { useMicrophone, type Microphone } from "../mic/useMicrophone";
-import { useWakeLock } from "../mic/useWakeLock";
+import { DeviceCard } from "../audio/ChannelsPanel";
+import { applyChannelCommand, describeInputs } from "../audio/channels";
+import { useInputs } from "../audio/useInputs";
+import { useWakeLock } from "../audio/useWakeLock";
 import { isChannelMessage, nowMs, type ChannelMessage } from "../net/channel";
 import { fetchIceServers } from "../net/ice";
 import { PeerLink, type LinkState, type Route } from "../net/peer";
@@ -11,15 +12,23 @@ import { defaultDeviceName, guestPeerId, saveDeviceName } from "../net/storage";
 import { navigate } from "../router";
 import { HOST_ID, formatCode, isValidCode, type ServerMessage } from "../../shared/protocol";
 import { LINK_TEXT, ROUTE_TEXT, SIGNALING_TEXT, stateClass } from "./format";
+import { StoragePanel } from "../rec/StoragePanel";
 import { TakesPanel, formatDuration } from "../rec/TakesPanel";
 import { useRecorder, type Recorder } from "../rec/useRecorder";
+import { Uploader, type UploadStatus } from "../transfer/uploader";
 
 const RETRY_MS = 2000;
+// Levels go out at most this often (~16×/s).
+const LEVEL_INTERVAL_MS = 60;
 
 export function JoinPage({ code }: { code: string }) {
-  const mic = useMicrophone();
+  const inputs = useInputs();
   const valid = isValidCode(code);
+  const [peerId] = useState(() => (valid ? guestPeerId(code) : ""));
   const [name, setName] = useState(defaultDeviceName);
+  const [savedName, setSavedName] = useState(name);
+  const [upload, setUpload] = useState<Record<string, UploadStatus>>({});
+  const uploaderRef = useRef<Uploader | undefined>(undefined);
   const [signaling, setSignaling] = useState<SignalingStatus>("connecting");
   const [hostOnline, setHostOnline] = useState(false);
   const [link, setLink] = useState<LinkState | "waiting">("waiting");
@@ -28,19 +37,32 @@ export function JoinPage({ code }: { code: string }) {
   const clientRef = useRef<SignalingClient | undefined>(undefined);
   const linkRef = useRef<PeerLink | undefined>(undefined);
   const nameRef = useRef(name);
-  const infoRef = useRef<ChannelMessage>({ t: "info", status: "idle", devices: [] });
-  const recorder = useRecorder(mic, name);
+  const infoRef = useRef<ChannelMessage | undefined>(undefined);
+  const recorder = useRecorder(inputs, { sessionCode: code, deviceId: peerId, deviceName: savedName }, () =>
+    uploaderRef.current?.kick(),
+  );
   const recorderRef = useRef<Recorder>(recorder);
   recorderRef.current = recorder;
-  const micRef = useRef<Microphone>(mic);
-  micRef.current = mic;
+  const inputsRef = useRef(inputs);
+  inputsRef.current = inputs;
+  const commitNameRef = useRef<(value: string) => void>(() => undefined);
 
   // Phones dim and lock quickly; keep the screen on while this device is a live input.
-  useWakeLock(mic.status === "ready" || mic.status === "recovering");
+  useWakeLock(inputs.channels.some((channel) => channel.status === "ready" || channel.status === "recovering"));
 
   useEffect(() => {
     if (!valid) return;
-    const peerId = guestPeerId(code);
+    const uploader = new Uploader({ sessionCode: code, link: () => linkRef.current, onStatus: setUpload });
+    uploaderRef.current = uploader;
+    uploader.kick();
+    return () => {
+      uploader.dispose();
+      if (uploaderRef.current === uploader) uploaderRef.current = undefined;
+    };
+  }, [code, valid]);
+
+  useEffect(() => {
+    if (!valid) return;
     let disposed = false;
     let hostIsOnline = false;
     let retryTimer: number | undefined;
@@ -54,7 +76,10 @@ export function JoinPage({ code }: { code: string }) {
         onState: (state) => {
           if (linkRef.current !== peer) return;
           setLink(state);
-          if (state !== "connected") setRoute(undefined);
+          if (state !== "connected") {
+            setRoute(undefined);
+            uploaderRef.current?.reset();
+          }
           if (state === "failed") {
             retryTimer = window.setTimeout(() => {
               if (hostIsOnline && linkRef.current === peer && !disposed) startLink(iceServers);
@@ -62,17 +87,22 @@ export function JoinPage({ code }: { code: string }) {
           }
         },
         onOpen: () => {
-          peer.send(infoRef.current);
+          if (infoRef.current) peer.send(infoRef.current);
           peer.send(recStateMessage(recorderRef.current));
         },
+        onFilesOpen: () => uploaderRef.current?.kick(),
         onMessage: (message) => {
           if (!isChannelMessage(message)) return;
+          if (uploaderRef.current?.handle(message)) return;
           if (message.t === "ping") {
             peer.send({ t: "pong", id: message.id, t0: message.t0, tg: nowMs() });
           } else if (message.t === "rec") {
             void handleRecCommand(message, recorderRef.current, (reply) => linkRef.current?.send(reply));
-          } else if (message.t === "mic") {
-            handleMicCommand(message, micRef.current, Boolean(recorderRef.current.active));
+          } else if (message.t === "ch") {
+            const locked = Boolean(recorderRef.current.active);
+            applyChannelCommand(inputsRef.current.manager, message.cmd, locked);
+          } else if (message.t === "rename") {
+            commitNameRef.current(message.name);
           }
         },
       });
@@ -124,7 +154,7 @@ export function JoinPage({ code }: { code: string }) {
       linkRef.current?.close();
       linkRef.current = undefined;
     };
-  }, [code, valid]);
+  }, [code, valid, peerId]);
 
   useEffect(() => {
     if (link !== "connected") return;
@@ -140,40 +170,42 @@ export function JoinPage({ code }: { code: string }) {
   }, [recorder.active?.frames, recorder.active?.takeId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const locked = Boolean(recorder.active);
+  const deviceInputs = describeInputs(inputs, inputs.manager, locked);
+  const infoJson = JSON.stringify(deviceInputs);
   useEffect(() => {
-    infoRef.current = {
-      t: "info",
-      status: mic.status,
-      sampleRate: mic.sampleRate,
-      channels: mic.channels,
-      deviceId: mic.selectedId || undefined,
-      devices: mic.devices.filter((device) => device.deviceId),
-      blocked: mic.blocked,
-      muted: mic.muted,
-      message: mic.message,
-      locked,
-    };
+    infoRef.current = { t: "info", ...(JSON.parse(infoJson) as typeof deviceInputs) };
     linkRef.current?.send(infoRef.current);
-  }, [mic.status, mic.sampleRate, mic.channels, mic.selectedId, mic.devices, mic.blocked, mic.muted, mic.message, locked]);
+  }, [infoJson]);
 
-  // The meter worklet reports ~50×/s even in a background tab; forward every third report.
+  // Meter worklets keep reporting in a background tab (timers get throttled),
+  // so levels are sent from their callbacks, at most every LEVEL_INTERVAL_MS.
   useEffect(() => {
-    let count = 0;
-    return mic.levels.subscribe(() => {
-      if (++count % 3) return;
-      const peaks = mic.levels.takeHeld().map((peak) => Math.round(peak * 1000) / 1000);
-      linkRef.current?.sendLossy({ t: "lv", p: peaks } satisfies ChannelMessage);
-    });
-  }, [mic.levels]);
+    let last = 0;
+    const send = () => {
+      const now = performance.now();
+      if (now - last < LEVEL_INTERVAL_MS) return;
+      last = now;
+      const levels: Record<string, number[]> = {};
+      for (const channel of inputs.channels) {
+        const held = channel.levels.takeHeld();
+        if (held.length) levels[channel.id] = held.map((peak) => Math.round(peak * 1000) / 1000);
+      }
+      if (Object.keys(levels).length) linkRef.current?.sendLossy({ t: "lv", c: levels } satisfies ChannelMessage);
+    };
+    const unsubscribe = inputs.channels.map((channel) => channel.levels.subscribe(send));
+    return () => unsubscribe.forEach((stop) => stop());
+  }, [inputs.channels]);
 
-  const commitName = useCallback(() => {
-    const trimmed = name.trim() || defaultDeviceName();
+  const commitName = useCallback((value: string) => {
+    const trimmed = value.replace(/\s+/g, " ").trim().slice(0, 40) || defaultDeviceName();
     setName(trimmed);
     if (trimmed === nameRef.current) return;
     nameRef.current = trimmed;
+    setSavedName(trimmed);
     saveDeviceName(trimmed);
     clientRef.current?.send({ type: "rename", name: trimmed });
-  }, [name]);
+  }, []);
+  commitNameRef.current = commitName;
 
   const status = !hostOnline && link !== "connected" ? "Waiting for host" : LINK_TEXT[link];
 
@@ -210,7 +242,7 @@ export function JoinPage({ code }: { code: string }) {
             className="device-card"
             onSubmit={(event) => {
               event.preventDefault();
-              commitName();
+              commitName(name);
             }}
           >
             <p className="card-kicker">THIS DEVICE</p>
@@ -224,10 +256,10 @@ export function JoinPage({ code }: { code: string }) {
               value={name}
               maxLength={40}
               onChange={(event) => setName(event.target.value)}
-              onBlur={commitName}
+              onBlur={() => commitName(name)}
               autoComplete="off"
             />
-            <p className="mic-message">Shown as the track name on the host. You can change it any time.</p>
+            <p className="mic-message">Shown on the host and in track names. The host can change it too.</p>
           </form>
 
           <div className="level-card">
@@ -259,12 +291,23 @@ export function JoinPage({ code }: { code: string }) {
 
         <div className="workspace-heading section-gap">
           <div>
-            <p className="eyebrow">YOUR TRACK</p>
-            <h2>Your microphone</h2>
+            <p className="eyebrow">YOUR CHANNELS</p>
+            <h2>Inputs on this device</h2>
           </div>
-          <MicStatusPill mic={mic} />
         </div>
-        <MicPanel mic={mic} locked={Boolean(recorder.active)} />
+        <ul className="device-list">
+          <DeviceCard
+            id="local"
+            name={savedName}
+            tag="THIS DEVICE"
+            inputs={deviceInputs}
+            connected
+            local
+            levels={(channelId) => inputs.channels.find((channel) => channel.id === channelId)!.levels}
+            onCommand={(command) => applyChannelCommand(inputs.manager, command, locked, true)}
+            onResume={() => void inputs.manager.resume()}
+          />
+        </ul>
 
         <div className="workspace-heading section-gap">
           <div>
@@ -277,7 +320,8 @@ export function JoinPage({ code }: { code: string }) {
             </button>
           )}
         </div>
-        <TakesPanel recorder={recorder} />
+        <TakesPanel recorder={recorder} upload={upload} sessionCode={code} />
+        <StoragePanel disabled={locked} onCleared={() => void recorder.refresh()} />
       </section>
     </Layout>
   );
@@ -286,15 +330,15 @@ export function JoinPage({ code }: { code: string }) {
 function recStateMessage(recorder: Recorder, override?: "stopped"): ChannelMessage {
   const active = override ? undefined : recorder.active;
   return active
-    ? { t: "rec-state", state: "recording", takeId: active.takeId, frames: active.frames, sampleRate: active.sampleRate }
+    ? {
+        t: "rec-state",
+        state: "recording",
+        takeId: active.takeId,
+        frames: active.frames,
+        sampleRate: active.sampleRate,
+        tracks: active.tracks,
+      }
     : { t: "rec-state", state: "stopped" };
-}
-
-function handleMicCommand(message: Extract<ChannelMessage, { t: "mic" }>, mic: Microphone, recording: boolean) {
-  if (recording) return;
-  if (message.action === "select") mic.select(message.deviceId);
-  else if (message.action === "on") void mic.start(mic.selectedId || undefined, { auto: true });
-  else mic.release();
 }
 
 async function handleRecCommand(
@@ -304,16 +348,17 @@ async function handleRecCommand(
 ) {
   try {
     if (message.action === "start") {
-      await recorder.start(message.takeId, message.name);
-      reply({ t: "rec-state", state: "recording", takeId: message.takeId, frames: 0 });
+      const tracks = await recorder.start(message.takeId, message.name);
+      reply({ t: "rec-state", state: "recording", takeId: message.takeId, frames: 0, tracks });
     } else if (recorder.active?.takeId === message.takeId) {
-      const meta = await recorder.stop();
+      const manifests = await recorder.stop();
       reply({
         t: "rec-state",
         state: "stopped",
         takeId: message.takeId,
-        frames: meta?.frames,
-        sampleRate: meta?.sampleRate,
+        frames: manifests[0]?.frames,
+        sampleRate: manifests[0]?.sampleRate,
+        tracks: manifests.length,
       });
     }
   } catch (error) {

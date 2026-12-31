@@ -11,12 +11,18 @@ type Options = {
   sendSignal: (data: SignalPayload) => void;
   onState: (state: LinkState) => void;
   onMessage: (message: unknown) => void;
+  onBinary?: (data: ArrayBuffer) => void;
   onOpen?: () => void;
+  onFilesOpen?: () => void;
 };
 
 const CHANNEL_LABEL = "control";
 // Unordered, no retransmits: a late level reading is worthless.
 const LOSSY_LABEL = "levels";
+// Reliable and ordered, for recorded audio files.
+const FILES_LABEL = "files";
+const FILES_HIGH_WATER = 1 << 20;
+const FILES_LOW_WATER = 256 * 1024;
 
 function isPrivateAddress(address: string | undefined): boolean {
   if (!address) return false;
@@ -27,14 +33,15 @@ function isPrivateAddress(address: string | undefined): boolean {
   );
 }
 
-// One WebRTC peer connection with a reliable control channel and a lossy
-// channel for meter levels. The guest
+// One WebRTC peer connection with a reliable control channel, a lossy
+// channel for meter levels and a binary channel for file uploads. The guest
 // is always the offerer, so there is no offer glare to resolve.
 export class PeerLink {
   readonly linkId: string;
   private readonly pc: RTCPeerConnection;
   private channel: RTCDataChannel | undefined;
   private lossy: RTCDataChannel | undefined;
+  private files: RTCDataChannel | undefined;
   private pendingCandidates: RTCIceCandidateInit[] = [];
   private closed = false;
   private readonly options: Options;
@@ -66,6 +73,7 @@ export class PeerLink {
   async startAsOfferer() {
     this.attachChannel(this.pc.createDataChannel(CHANNEL_LABEL, { ordered: true }));
     this.attachChannel(this.pc.createDataChannel(LOSSY_LABEL, { ordered: false, maxRetransmits: 0 }));
+    this.attachChannel(this.pc.createDataChannel(FILES_LABEL, { ordered: true }));
     await this.pc.setLocalDescription(await this.pc.createOffer());
     this.sendDescription();
   }
@@ -102,6 +110,31 @@ export class PeerLink {
     if (channel?.readyState !== "open" || channel.bufferedAmount > 16_384) return false;
     channel.send(JSON.stringify(message));
     return true;
+  }
+
+  // Waits while the send buffer is full. Resolves false once the channel is gone.
+  async sendBinary(data: ArrayBuffer | Uint8Array<ArrayBuffer>): Promise<boolean> {
+    const channel = this.files;
+    if (channel?.readyState !== "open") return false;
+    if (channel.bufferedAmount > FILES_HIGH_WATER) {
+      channel.bufferedAmountLowThreshold = FILES_LOW_WATER;
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          channel.removeEventListener("bufferedamountlow", done);
+          channel.removeEventListener("close", done);
+          resolve();
+        };
+        channel.addEventListener("bufferedamountlow", done);
+        channel.addEventListener("close", done);
+      });
+      if (channel.readyState !== "open") return false;
+    }
+    channel.send(data);
+    return true;
+  }
+
+  get canSendBinary(): boolean {
+    return this.files?.readyState === "open";
   }
 
   async route(): Promise<Route | undefined> {
@@ -146,6 +179,7 @@ export class PeerLink {
     this.closed = true;
     this.channel?.close();
     this.lossy?.close();
+    this.files?.close();
     this.pc.close();
     this.options.onState("closed");
   }
@@ -160,6 +194,15 @@ export class PeerLink {
   }
 
   private attachChannel(channel: RTCDataChannel) {
+    if (channel.label === FILES_LABEL) {
+      this.files = channel;
+      channel.binaryType = "arraybuffer";
+      channel.addEventListener("open", () => this.options.onFilesOpen?.());
+      channel.addEventListener("message", (event) => {
+        if (event.data instanceof ArrayBuffer) this.options.onBinary?.(event.data);
+      });
+      return;
+    }
     if (channel.label === LOSSY_LABEL) {
       this.lossy = channel;
     } else if (channel.label === CHANNEL_LABEL) {

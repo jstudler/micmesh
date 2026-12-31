@@ -65,3 +65,36 @@ export function defaultDeviceName(): string {
 export function saveDeviceName(name: string) {
   localStorage.setItem(NAME_KEY, name);
 }
+
+// What the host knows about each device in a take. Clock estimates at start
+// and stop are the first input for aligning the tracks later.
+export type TakeDevice = {
+  name: string;
+  state?: "recording" | "stopped" | "error";
+  tracks?: number;
+  message?: string;
+  clockAtStart?: { offsetMs: number; rttMs: number };
+  clockAtStop?: { offsetMs: number; rttMs: number };
+};
+
+export type SessionTake = {
+  takeId: string;
+  name: string;
+  startedAt: number;
+  stoppedAt?: number;
+  devices: Record<string, TakeDevice>;
+};
+
+const takesKey = (code: string) => `micmesh.takes.${code}`;
+
+export function loadSessionTakes(code: string): SessionTake[] {
+  return read<SessionTake[]>(takesKey(code)) ?? [];
+}
+
+export function saveSessionTakes(code: string, takes: SessionTake[]) {
+  try {
+    localStorage.setItem(takesKey(code), JSON.stringify(takes));
+  } catch {
+    // Storage full or blocked: the list is rebuilt from the tracks on disk.
+  }
+}
