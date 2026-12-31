@@ -1,6 +1,7 @@
 import { networkInterfaces } from "node:os";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { cloudflare } from "@cloudflare/vite-plugin";
 import basicSsl from "@vitejs/plugin-basic-ssl";
 
 const PORT = 5173;
@@ -18,15 +19,12 @@ function lanOrigins(): string[] {
 // `--mode lan` serves over HTTPS with a self-signed certificate, because
 // phones only allow microphone access in a secure context.
 export default defineConfig(({ mode }) => ({
-  plugins: [react(), ...(mode === "lan" ? [basicSsl()] : [])],
+  plugins: [react(), cloudflare(), ...(mode === "lan" ? [basicSsl()] : [])],
   define: {
     __LAN_ORIGINS__: JSON.stringify(mode === "lan" ? lanOrigins() : []),
   },
   server: {
     port: PORT,
     strictPort: true,
-    proxy: {
-      "/api": { target: "http://127.0.0.1:8787", ws: true },
-    },
   },
 }));

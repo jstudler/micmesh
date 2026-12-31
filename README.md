@@ -13,9 +13,9 @@ npm ci
 npm run dev
 ```
 
-This starts Vite (the app) and `wrangler dev` (the signaling Worker on
-127.0.0.1:8787; Vite proxies `/api` to it). Open the localhost URL printed by
-Vite.
+This runs `cf dev`: one Vite server with the Cloudflare Vite plugin serves the
+app and runs the signaling Worker (`/api/*`, including the `Room` Durable
+Object) locally in workerd. Open the localhost URL printed by Vite.
 
 ## Test with phones over the LAN
 
@@ -44,7 +44,8 @@ page manually. This is for development only.
 ## TURN (optional)
 
 Without TURN only STUN is used, which is fine on a LAN. To test across networks,
-create `.dev.vars` with a Cloudflare Realtime TURN key:
+create `.dev.vars` (git-ignored, loaded by `cf dev`) with a Cloudflare Realtime
+TURN key:
 
 ```sh
 TURN_KEY_ID=...
@@ -53,62 +54,77 @@ TURN_KEY_API_TOKEN=...
 
 ## Release on Cloudflare
 
-Cloudflare Pages serves the app. Its Pages Function forwards `/api/*`, including
-WebSocket upgrades, to the `micmesh-signaling` Worker through a service binding.
-The Worker and Pages project must be in the same Cloudflare account. The Worker
-does not need a public URL.
+One Worker, `micmesh`, serves the built site as static assets and handles
+`/api/*` (signaling, `Room` Durable Object). It is configured in
+[`cloudflare.config.ts`](./cloudflare.config.ts) and deployed with the
+Cloudflare CLI ([`cf`](https://developers.cloudflare.com/cf/)), which is a
+dev dependency. Use Node.js 22 or newer.
 
-### 1. Verify and push
+| What | How | URL |
+| --- | --- | --- |
+| Production | Workers Builds deploys every commit on `main` | `https://micmesh.app` |
+| Branch dev release | Workers Builds deploys every other branch as a Preview | `https://<branch>-micmesh.<subdomain>.workers.dev` |
+| Local dev release | `npm run deploy:preview` | `https://<name>-micmesh.<subdomain>.workers.dev` |
 
-Use Node.js 22 or newer.
+Each Preview has its own Durable Object storage (the Worker reaches `Room`
+through `ctx.exports`), so dev releases never share sessions with production.
+Previews are public but not indexed (`X-Robots-Tag: noindex`); put them behind
+Cloudflare Access if they must be private. The Worker itself has no
+`workers.dev` URL; production is only on `micmesh.app`.
+
+### 1. Log in and check the build
 
 ```sh
+npx cf auth login
 npm ci
 npm run build
-npm run deploy:worker -- --dry-run
-git push -u origin main
+npx cf deploy --prebuilt --dry-run
 ```
 
-### 2. Deploy the signaling Worker
+`micmesh.app` must be a zone in the same Cloudflare account; `cf deploy` adds
+the custom domain and its DNS record.
 
-```sh
-npx wrangler login
-npx wrangler whoami
-npm run deploy:worker
-```
+### 2. Connect GitHub (production and branch Previews)
 
-Run the Worker deploy command again whenever the backend changes; a Pages build
-does not deploy it.
-
-### 3. Connect Cloudflare Pages to GitHub
-
-In **Workers & Pages → Create application → Pages**, import
-[`jstudler/micmesh`](https://github.com/jstudler/micmesh) and use these settings:
+In **Workers & Pages → Create application → GitHub**, pick
+[`jstudler/micmesh`](https://github.com/jstudler/micmesh) and use:
 
 | Setting | Value |
 | --- | --- |
-| Project name | `micmesh` |
+| Project (Worker) name | `micmesh` (must match `cloudflare.config.ts`) |
 | Production branch | `main` |
 | Root directory | Repository root |
-| Build command | `npm run build` |
-| Build output directory | `dist` |
-| Build image | V3 (Node.js 22) |
+| Build command | `npm run typecheck` |
+| Deploy command | `npx cf deploy` |
+| Preview command | `npx cf previews deploy` (under advanced settings if not shown) |
 
-Deploy after the Worker is live. The service binding is declared in
-[`wrangler.jsonc`](./wrangler.jsonc). Disable automatic preview deployments in
-the Pages branch settings unless you want preview builds to use the production
-signaling Worker.
+Then under **Settings → Build → Branch control**, enable **Preview Builds**
+for non-production branches. Node.js is pinned by
+[`.node-version`](./.node-version). A push to `main` deploys `micmesh.app`; a
+push to any other branch creates or updates that branch's Preview and links it
+on the pull request.
+
+### 3. Dev release from your machine
+
+```sh
+npm run deploy:preview                            # Preview named after the current git branch
+npm run deploy:preview -- --preview-name joel-test # or pick a name
+```
+
+The command prints JSON with the Preview URL. It uploads your working tree,
+including uncommitted changes, and never touches production. To deploy
+production by hand (normally Workers Builds does this), run `npm run deploy`.
 
 ### 4. Smoke-test the release
 
-Open `/host` directly on the Pages HTTPS URL. Create a session on a desktop,
-join from a phone on the same Wi-Fi, then record, stop, and download a WAV from
-both devices. `GET /api/ice` on the Pages URL should return JSON with
-`"turn": false` when TURN is not configured.
+Open `/host` directly on the HTTPS URL. Create a session on a desktop, join
+from a phone, then record, stop, and download a WAV from both devices.
+`GET /api/ice` should return JSON with `"turn": false` when TURN is not
+configured.
 
 Start with STUN only. Some cross-network connections require TURN. Before
 enabling TURN on a public release, restrict access to `/api/ice`: it currently
 issues relay credentials to anyone who calls it. Set `TURN_KEY_ID` and
-`TURN_KEY_API_TOKEN` as Worker secrets using
-`npx wrangler secret put <NAME> --config wrangler.signaling.jsonc`; never put
-them in Pages build variables or Git.
+`TURN_KEY_API_TOKEN` as Worker secrets with
+`npx cf workers secrets update <NAME> --worker micmesh`; never put them in
+build variables or Git.

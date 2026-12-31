@@ -12,8 +12,9 @@ import {
   type ServerMessage,
 } from "../shared/protocol";
 
+// TURN secrets are optional, so they are not declared in cloudflare.config.ts
+// (declared secrets must exist at deploy time). Without them, /api/ice is STUN-only.
 export interface Env {
-  ROOMS: DurableObjectNamespace<Room>;
   TURN_KEY_ID?: string;
   TURN_KEY_API_TOKEN?: string;
 }
@@ -230,14 +231,16 @@ async function iceServers(env: Env): Promise<Response> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    // ctx.exports gives each Worker Preview its own isolated Room namespace.
+    const rooms = ctx.exports.Room;
     const url = new URL(request.url);
 
     if (url.pathname === "/api/rooms" && request.method === "POST") {
       for (let attempt = 0; attempt < 5; attempt++) {
         const code = randomCode();
         const hostToken = crypto.randomUUID();
-        if (await env.ROOMS.get(env.ROOMS.idFromName(code)).init(hostToken)) {
+        if (await rooms.getByName(code).init(hostToken)) {
           return json({ code, hostToken }, 201);
         }
       }
@@ -251,7 +254,7 @@ export default {
       }
       const code = socketMatch[1];
       if (!isValidCode(code)) return json({ error: "Invalid session code." }, 404);
-      return env.ROOMS.get(env.ROOMS.idFromName(code)).fetch(request);
+      return rooms.getByName(code).fetch(request);
     }
 
     if (url.pathname === "/api/ice" && request.method === "GET") {
