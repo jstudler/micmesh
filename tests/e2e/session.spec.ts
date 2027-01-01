@@ -1,12 +1,14 @@
 import { expect, test } from "@playwright/test";
-import { collected, downloadBytes, guestCards, hostSession, joinGuest, record, turnOnFirstChannel, wavInfo } from "./helpers";
+import { collected, downloadBytes, guestCards, hostSession, joinGuest, record, turnOnFirstChannel, wavInfo, closeDevices } from "./helpers";
+
+test.afterEach(closeDevices);
 
 const RECORD_SECONDS = 12;
 
 test("a guest's take is uploaded to the host and verified", async ({ browser }) => {
-  const { host, code } = await hostSession(browser);
+  const { host } = await hostSession(browser);
   await turnOnFirstChannel(host, "device-host");
-  const guest = await joinGuest(browser, code);
+  const guest = await joinGuest(browser, host);
   await turnOnFirstChannel(guest, "device-local");
 
   // The guest's live channel shows up on the host.
@@ -50,8 +52,8 @@ test("a device records each of its channels as its own track", async ({ browser 
 });
 
 test("a take cut off by a guest reload is recovered and collected", async ({ browser }) => {
-  const { host, code } = await hostSession(browser);
-  const guest = await joinGuest(browser, code);
+  const { host } = await hostSession(browser);
+  const guest = await joinGuest(browser, host);
   await turnOnFirstChannel(guest, "device-local");
 
   await host.getByRole("button", { name: "Start recording" }).click();
@@ -60,9 +62,10 @@ test("a take cut off by a guest reload is recovered and collected", async ({ bro
   await guest.reload();
   await host.getByRole("button", { name: "Stop recording" }).click();
 
-  const row = collected(host);
-  await expect(row).toHaveCount(1);
+  // If the guest is back before Stop, it also records a second part (see host-ui.spec.ts).
+  const row = collected(host).filter({ hasText: "interrupted" });
+  await expect(row).toHaveCount(1, { timeout: 30_000 });
   await expect(row).toHaveAttribute("data-state", "done", { timeout: 60_000 });
-  await expect(row).toContainText("interrupted");
+  await expect(collected(host, "pending")).toHaveCount(0, { timeout: 60_000 });
   await expect(guest.getByTestId("takes-panel").getByText("On host ✓")).toBeVisible({ timeout: 30_000 });
 });

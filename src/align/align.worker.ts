@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 import { wavHeader } from "../rec/wav";
 import { alignTrack, envelopeOf } from "./align";
-import type { AlignResults, TrackRef, WorkerReply, WorkerRequest } from "./protocol";
+import type { AlignResults, Overview, TrackRef, WorkerReply, WorkerRequest } from "./protocol";
 import { EXPORTS_DIR } from "./protocol";
 import { renderMono, renderTrack } from "./render";
 import { OpfsTrackSource } from "./source";
@@ -35,6 +35,48 @@ function toPcm24(planes: Float32Array[]): Uint8Array {
     }
   }
   return out;
+}
+
+const MAX_BUCKETS = 200_000;
+
+async function overview(source: OpfsTrackSource, progress: (fraction: number, label: string) => void): Promise<Overview> {
+  const per = Math.max(Math.round(source.sampleRate / 100), Math.ceil(source.frames / MAX_BUCKETS), 1);
+  const count = Math.ceil(source.frames / per);
+  const min = new Float32Array(count);
+  const max = new Float32Array(count);
+  let peak = 0;
+  const chunk = per * 512;
+  for (let from = 0; from < source.frames; from += chunk) {
+    const planes = await source.read(from, Math.min(chunk, source.frames - from));
+    const frames = planes[0]?.length ?? 0;
+    for (let start = 0; start < frames; start += per) {
+      const end = Math.min(frames, start + per);
+      let lo = 0;
+      let hi = 0;
+      for (const plane of planes) {
+        for (let i = start; i < end; i++) {
+          const v = plane[i];
+          if (v < lo) lo = v;
+          else if (v > hi) hi = v;
+        }
+      }
+      const bucket = (from + start) / per;
+      min[bucket] = lo;
+      max[bucket] = hi;
+      peak = Math.max(peak, hi, -lo);
+    }
+    progress(Math.min(1, (from + chunk) / source.frames), "Reading waveform");
+  }
+  return { bucketSeconds: per / source.sampleRate, seconds: source.frames / source.sampleRate, min, max, peak };
+}
+
+function transferables(value: unknown): ArrayBuffer[] {
+  if (Array.isArray(value)) return value.filter((v): v is Float32Array => v instanceof Float32Array).map((v) => v.buffer as ArrayBuffer);
+  if (value && typeof value === "object" && "min" in value && "max" in value) {
+    const { min, max } = value as Overview;
+    return [min.buffer as ArrayBuffer, max.buffer as ArrayBuffer];
+  }
+  return [];
 }
 
 async function exportsDir(takeId: string) {
@@ -72,6 +114,8 @@ async function handle(request: WorkerRequest, progress: (fraction: number, label
       }
       return out;
     }
+    case "overview":
+      return overview(await OpfsTrackSource.open(request.track.root, request.track.manifest), progress);
     case "render": {
       const dir = await exportsDir(request.takeId);
       const names: string[] = [];
@@ -112,8 +156,7 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   };
   handle(request, progress).then(
     (value) => {
-      const transfer = Array.isArray(value) && value[0] instanceof Float32Array ? (value as Float32Array[]).map((v) => v.buffer) : [];
-      self.postMessage({ id: request.id, type: "result", value } satisfies WorkerReply, transfer);
+      self.postMessage({ id: request.id, type: "result", value } satisfies WorkerReply, transferables(value));
     },
     (error: unknown) => {
       self.postMessage({ id: request.id, type: "error", message: error instanceof Error ? error.message : String(error) } satisfies WorkerReply);

@@ -1,6 +1,6 @@
 # micmesh: analysis and decision points
 
-Status: Phase 1 (record and collect) implemented, except FLAC. Built so far: mic check, signaling Worker (one Durable Object per room), join by QR code, link or code, a WebRTC link with round-trip and clock-offset readings, host-controlled Record/Stop, several channels per device, each recording 24-bit PCM in ~10 s segments to OPFS (worklet → worker) with a timing log, upload of closed segments to the host while recording over a binary data channel with CRC check and acknowledgement, resume after reconnect or reload, recovery of takes cut off by a reload or crash, a host collection view with per-track status, WAV and per-take ZIP export (with `project.json` including clock estimates), storage usage, persistence and clear-all. Automated: Vitest unit tests and Playwright end-to-end tests on Chromium (host + guest in one browser). Not yet verified: long takes and screen lock on iOS (D3), multiple channels on phones, transfer on Safari and Firefox, the relayed (TURN) path, alignment (D8) and drift (D15). Research date: 2026-12-29. Updated: 2026-12-31.
+Status: Phases 1–4 implemented (record and collect, align, mix, stretch), except FLAC transfer. See §6 for implementation notes per phase. Automated: Vitest unit and browser tests and Playwright end-to-end tests on Chromium (host and guests in one browser, fake mics). Not yet verified on real hardware: long takes and screen lock on iOS (D3), multiple channels and stereo on phones, transfer on Safari and Firefox, the relayed (TURN) path, alignment in real rooms (D8, D15), and the DAW project files in the actual applications. Research date: 2026-12-29. Updated: 2026-12-31.
 
 ## Terms
 
@@ -548,13 +548,15 @@ Start with **Playwright running natively on the Mac**; add Podman only for what 
 
 Podman Compose (the layout above) becomes worthwhile for: Firefox with PulseAudio virtual mics, network faults with `tc netem`, the relayed path with a local TURN server and blocked direct traffic, and CI parity. None of these is needed for the current tests.
 
+Update (2027-01-01): the Vitest `browser` project also runs on Firefox (`BROWSERS=firefox`, a separate CI job); all storage, recorder and transfer tests pass there. Playwright's WebKit cannot open OPFS in its ephemeral contexts, so Safari stays manual. What remains unproven on real devices (long takes, storage exhaustion and eviction, page suspension, device interruption, reconnect and resume, direct versus TURN paths on each browser) is tracked as a release checklist in [docs/release-matrix.md](docs/release-matrix.md).
+
 ## 5. Proposed architecture
 
 ```mermaid
 flowchart LR
   subgraph Cloud
     S[Static PWA]
-    G[Signaling: room and join code]
+    G[Signaling: session and join code]
   end
   subgraph Client[Recording device]
     C1[Mic] --> C2[AudioWorklet] --> C3[FLAC worker] --> C4[(OPFS)]
@@ -577,8 +579,8 @@ flowchart LR
 | 0. Spikes | iOS/Android long capture, stereo, WebRTC on LAN and over internet (direct and relayed), drift measurement, capture clock behaviour, mixed sample rates, stage 1 estimate accuracy, alignment prototype, container test harness | Go/no-go on D1, D3, D5, D8, D13, D15 |
 | 1. Record and collect | Sessions, join over LAN and internet, start/stop, multiple takes, local storage, upload while recording, restore, clear cache, raw export | A full rehearsal ends with all files on the host, over both a direct and a relayed connection |
 | 2. Align | Offset and drift correction, manual fix UI, aligned stem export | Residual error under 5 ms on the test set (shared sound). Implemented, see below |
-| 3. Mix | Rename, volume, pan, EQ, compressor, saturator, stereo bounce | 1 h, 8-track bounce completes without memory failure |
-| 4. Stretch | Lite host on phones and tablets, Ableton export, multi-room without fine alignment (adds ability to assign mics to different rooms and only fine aligns signals in the same room) | |
+| 3. Mix | Rename, volume, pan, EQ, compressor, saturator, stereo bounce | 1 h, 8-track bounce completes without memory failure. Implemented, see below |
+| 4. Stretch | Lite host on phones and tablets, Ableton export, multi-room without fine alignment (adds ability to assign mics to different rooms and only fine aligns signals in the same room) | Implemented, see below |
 
 ### Phase 2 implementation notes (2026-12-31)
 
@@ -589,6 +591,32 @@ flowchart LR
 - **Export:** windowed-sinc resampling (polyphase, 16 zero crossings) to the project rate, which also applies drift; all stems span the union of the aligned tracks, silence-padded.
 - **Measured:** synthetic tests (150 s, 80 ppm drift, 44.1 vs 48 kHz, noise) align under 1 ms; the browser e2e test measures residuals under 0.001 ms between exported stems.
 - **Not done:** piecewise alignment across gaps or clock jumps within a take; real-room tests with different mics and distances (the residual target still needs confirming there).
+
+### Phases 3 and 4 implementation notes (2026-12-31)
+
+Built together with the extra requirements from the same day, in this order:
+
+1. **Terms and build:** “room” is now **session** everywhere (Worker routes `/api/sessions`, `Session` Durable Object with a rename migration from `Room`). The footer shows the build commit (`+` when the tree was dirty) and build time in UTC.
+2. **Security:** per-browser P-256 identity; the session is bound to the host's key; sockets sign a server challenge; the data channel is authenticated by both sides signing the link's DTLS fingerprints; the QR link pins the host key (`#h=`), a typed code falls back to trust on first use plus a 6-digit safety code; the host approves new devices (approved devices come back without asking); per-IP rate limits on new sessions and joins (burst 5, then 1 per 10 s; the host is never locked out); TURN credentials only for authenticated sockets; all peer input (labels, channel commands, manifests) is validated. Details in `docs/architecture.md` §10.
+3. **Join UX:** session name shown to guests, share button, code input formatting, clear messages for declined, unverified and failed hosts.
+4. **Host console:** tabs (Session, Record, Align, Mix), the tab survives a reload; status bars for “no channel on”, “device wants to join”, and on guests “disconnected” and “microphone off”; list of earlier sessions on this device with resume.
+5. **Channels:** mono or stereo per channel, choice of input number (In 1…N or pairs), several channels on one multichannel interface; auto-mono for stereo takes with one silent side.
+6. **Reconnect:** a device that comes back during a take records the rest as a new part (same take, new track).
+7. **Align view:** DAW-style timeline (lanes, ruler, zoom, drag to offset), track names, mute/solo, gain and normalize (peak −3 dBFS, applied to stems), rooms.
+8. **DAW export:** the aligned ZIP contains `.als` (Ableton Live 12), `.rpp` (REAPER), `.sesx` (Audition) and `.lof` (Audacity) next to `stems/`. Generated by `src/export/daw/` from `src/align/daw.ts`. *Not yet opened in the real applications;* the Ableton file follows the Live 12 schema (`MinorVersion 12.0_12300`) as far as known.
+9. **Mix:** `src/mix/` – parameters and validation (`params.ts`), RBJ biquads, compressor and saturator (`biquad.ts`, `dynamics.ts`), one engine shared by the live preview (AudioWorklet, `mix.worklet.ts`) and the bounce (worker, `bounce.ts`), which streams aligned tracks from OPFS block by block and writes the stereo WAV to OPFS, so memory stays flat for long takes.
+10. **Lite host and multi-room:** the host console fits a 390 px phone screen (tested); rooms group devices, each room aligned to its own reference, rooms placed by the clock estimate only (marked “Room ref · clock”).
+
+Tests: unit tests per module (`tests/unit/`), browser tests for workers and OPFS (`tests/browser/`) and Playwright end-to-end tests for each step (`tests/e2e/`: `signaling`, `flows`, `session`, `host-ui`, `channels`, `align`, `mix`).
+
+### UI, CI and hardening pass (2026-12-31, evening)
+
+- **EQ editor:** drag band points (frequency and gain), wheel or pinch on a point for Q, keyboard control (1–8, arrows, PageUp/PageDown), live post-EQ spectrum of the selected track, and an EQ bypass per track (`eqOn`, old mixes load as on). `src/mix/EqEditor.tsx`, `eqmath.ts`.
+- **One take:** Align and Mix open the only collected take without asking.
+- **UI fixes:** cards fit their content (the 252 px minimum only applies side by side), device tags stay on one line, take actions wrap on phones, the align toolbar's selects match the console.
+- **CI:** GitHub Actions for typecheck, ESLint, Vitest and Playwright; CodeQL; `npm audit` (high) and Gitleaks; Dependabot for npm and actions.
+- **Hardening:** CSP, `nosniff`, `no-referrer`, Permissions-Policy and framing denial for pages (`public/_headers`, tested against the production build by the `prod` Playwright project); the API refuses cross-origin requests (stops cross-site WebSocket hijacking and session creation from other pages).
+- **Help, shortcuts and tour:** `docs/user-guide.md` is the user documentation and is rendered in the app by a small Markdown renderer that builds React elements (only `https:` and in-page links). Help overlay (`?`, Help button) with sections, live shortcut list and GitHub link; shortcuts `1`–`4` (host tabs), `R` (record), `T` (tour), ignored while typing or with modifiers; guided tours for host (9 steps, switching tabs as needed) and guest (5 steps). `src/help/`, tests in `tests/unit/help.test.ts` and `tests/e2e/help.spec.ts`.
 
 ## 7. Main risks
 

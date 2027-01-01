@@ -24,6 +24,10 @@ export type HaveReply = {
 
 // Messages on the host <-> guest data channels.
 export type ChannelMessage =
+  // Each side proves its key over the link transcript (see shared/identity.ts).
+  | { t: "hello"; key: string; sig: string }
+  // Host → guest: whether the host let this device in.
+  | { t: "approval"; state: "pending" | "accepted" | "declined" }
   | { t: "ping"; id: number; t0: number }
   | { t: "pong"; id: number; t0: number; tg: number }
   // The guest's channels and inputs.
@@ -33,7 +37,8 @@ export type ChannelMessage =
   // Host → guest: change a channel, or the device name.
   | { t: "ch"; cmd: ChannelCommand }
   | { t: "rename"; name: string }
-  | { t: "rec"; action: "start"; takeId: string; name: string }
+  // `resume`: the device (re)joined while this take runs; it starts a new part if it isn't recording it.
+  | { t: "rec"; action: "start"; takeId: string; name: string; resume?: boolean }
   | { t: "rec"; action: "stop"; takeId: string }
   | ({ t: "rec-state" } & RecState)
   // Upload: guest asks what the host has, sends files on the binary channel,

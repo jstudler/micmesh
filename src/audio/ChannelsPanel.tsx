@@ -3,6 +3,7 @@ import type { ChannelCommand, ChannelInfo, DeviceInputs } from "./channels";
 import type { MicStatus } from "./inputs";
 import { channelText, LevelMeter } from "./LevelMeter";
 import type { LevelBus } from "./levels";
+import { inputCountOf, inputLabel, inputOptions, inputsTaken, isChannelMode, isInputIndex, type ChannelMode } from "./routing";
 
 const STATUS_TEXT: Record<MicStatus, string> = {
   idle: "Off",
@@ -41,7 +42,7 @@ export function DeviceSelect({
   id: string;
   devices: { deviceId: string; label: string }[];
   value: string;
-  // Inputs taken by other channels of the same device.
+  // Interfaces whose inputs are all taken by other channels of the same device.
   used?: Set<string>;
   onChange: (deviceId: string) => void;
   disabled: boolean;
@@ -145,7 +146,6 @@ export type DeviceCardProps = {
 export function DeviceCard(props: DeviceCardProps) {
   const { id, name, tag, inputs, connected, local, onCommand, onRename, note } = props;
   const locked = Boolean(inputs?.locked);
-  const used = new Set(inputs?.channels.map((channel) => channel.deviceId) ?? []);
 
   return (
     <li className={`device-group ${connected ? "" : "input-offline"}`} data-testid={`device-${id}`}>
@@ -185,7 +185,6 @@ export function DeviceCard(props: DeviceCardProps) {
                 deviceKey={id}
                 channel={channel}
                 inputs={inputs}
-                used={used}
                 connected={connected}
                 local={local}
                 bus={props.levels(channel.id)}
@@ -211,11 +210,89 @@ export function DeviceCard(props: DeviceCardProps) {
   );
 }
 
+// Interfaces with no input left for `channelId`. Data may come from a guest, so sanitize.
+export function fullInterfaces(inputs: DeviceInputs, channelId: string): Set<string> {
+  const taken = new Map<string, Set<number>>();
+  for (const other of inputs.channels) {
+    if (other.id === channelId) continue;
+    const mode: ChannelMode = isChannelMode(other.mode) ? other.mode : "mono";
+    const first = isInputIndex(other.firstInput) ? other.firstInput : 0;
+    const set = taken.get(other.deviceId) ?? new Set<number>();
+    for (const index of inputsTaken(mode, first)) set.add(index);
+    taken.set(other.deviceId, set);
+  }
+  const full = new Set<string>();
+  for (const [deviceId, set] of taken) {
+    const count = inputCountOf(inputs.devices.find((device) => device.deviceId === deviceId)?.inputs);
+    if (set.size >= count) full.add(deviceId);
+  }
+  return full;
+}
+
+function RoutingControls({
+  id,
+  channel,
+  disabled,
+  onCommand,
+}: {
+  id: string;
+  channel: ChannelInfo;
+  disabled: boolean;
+  onCommand: (command: ChannelCommand) => void;
+}) {
+  const mode: ChannelMode = isChannelMode(channel.mode) ? channel.mode : "mono";
+  const first = isInputIndex(channel.firstInput) ? channel.firstInput : 0;
+  // Until the interface was opened its size is unknown; keep the current choice listed.
+  const count = Math.max(inputCountOf(channel.inputCount), first + (mode === "stereo" ? 2 : 1));
+  const options = inputOptions(mode, count);
+  return (
+    <div className="channel-routing">
+      <div className="mode-toggle" role="group" aria-label="Channel mode">
+        {(["mono", "stereo"] as const).map((value) => (
+          <button
+            key={value}
+            type="button"
+            className="button button-secondary"
+            aria-pressed={mode === value}
+            disabled={disabled}
+            onClick={() => mode !== value && onCommand({ a: "mode", id: channel.id, mode: value })}
+          >
+            {value === "mono" ? "Mono" : "Stereo"}
+          </button>
+        ))}
+      </div>
+      <div className="select-wrap">
+        <select
+          id={id}
+          aria-label="Input number"
+          value={first}
+          disabled={disabled || options.length < 2}
+          onChange={(event) => onCommand({ a: "input", id: channel.id, index: Number(event.target.value) })}
+        >
+          {options.map((option) => (
+            <option key={option.index} value={option.index}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="m3.5 6 4.5 4 4.5-4" />
+        </svg>
+      </div>
+    </div>
+  );
+}
+
+function layoutText(channel: ChannelInfo): string {
+  const first = isInputIndex(channel.firstInput) ? channel.firstInput : 0;
+  if (channel.width) return `${channelText(channel.width)} · ${inputLabel(channel.width === 2 ? "stereo" : "mono", first)}`;
+  return channel.mode === "stereo" ? "Stereo" : "Mono";
+}
+
 function ChannelRow({
   deviceKey,
   channel,
   inputs,
-  used,
   connected,
   local,
   bus,
@@ -224,7 +301,6 @@ function ChannelRow({
   deviceKey: string;
   channel: ChannelInfo;
   inputs: DeviceInputs;
-  used: Set<string>;
   connected: boolean;
   local: boolean;
   bus: LevelBus;
@@ -235,7 +311,9 @@ function ChannelRow({
   const live = connected && status === "ready" && !inputs.blocked;
   const locked = inputs.locked;
   const label = inputs.devices.find((device) => device.deviceId === channel.deviceId)?.label;
-  const otherUsed = new Set([...used].filter((deviceId) => deviceId !== channel.deviceId));
+  const otherUsed = fullInterfaces(inputs, channel.id);
+  otherUsed.delete(channel.deviceId);
+  const inputCount = channel.inputCount ? inputCountOf(channel.inputCount) : undefined;
   const message = locked && connected ? "Locked while recording." : channel.message;
 
   return (
@@ -255,7 +333,8 @@ function ChannelRow({
       </div>
       <LevelMeter bus={bus} active={live} label={`${channel.name} input level`} compact />
       <p className="input-meta">
-        {rateText(channel.sampleRate)} · {channelText(channel.channelCount)}
+        {rateText(channel.sampleRate)} · {layoutText(channel)}
+        {inputCount ? ` of ${inputCount}` : ""}
         {label ? ` · ${label}` : ""}
       </p>
       <div className="input-controls">
@@ -275,6 +354,12 @@ function ChannelRow({
                   ? "Allow access to list inputs"
                   : "Waiting for microphone access"
           }
+        />
+        <RoutingControls
+          id={`route-${deviceKey}-${channel.id}`}
+          channel={channel}
+          disabled={!connected || locked || status === "requesting"}
+          onCommand={onCommand}
         />
         <div className="channel-buttons">
           <button

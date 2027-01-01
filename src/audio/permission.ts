@@ -1,9 +1,11 @@
+import { isChannelMode, isInputIndex, type ChannelMode } from "./routing";
+
 const PREFS_KEY = "micmesh.channels";
 const LEGACY_PREFS_KEY = "micmesh.mic";
 
 // Each channel's name, input and whether the user last left it on, so a
 // reload can reopen it without asking again.
-export type ChannelPrefs = { id: string; name: string; deviceId?: string; on: boolean };
+export type ChannelPrefs = { id: string; name: string; deviceId?: string; on: boolean; mode?: ChannelMode; input?: number };
 
 export function loadChannelPrefs(): ChannelPrefs[] {
   try {
@@ -11,7 +13,16 @@ export function loadChannelPrefs(): ChannelPrefs[] {
     if (raw) {
       const list = JSON.parse(raw) as Partial<ChannelPrefs>[];
       const valid = list.filter((item): item is ChannelPrefs => typeof item.id === "string" && typeof item.name === "string");
-      if (valid.length) return valid.map((item) => ({ ...item, on: item.on === true }));
+      if (valid.length) {
+        return valid.map((item) => ({
+          id: item.id,
+          name: item.name,
+          deviceId: typeof item.deviceId === "string" ? item.deviceId : undefined,
+          on: item.on === true,
+          mode: isChannelMode(item.mode) ? item.mode : undefined,
+          input: isInputIndex(item.input) ? item.input : undefined,
+        }));
+      }
     }
     const legacy = JSON.parse(localStorage.getItem(LEGACY_PREFS_KEY) ?? "{}") as { on?: unknown; deviceId?: unknown };
     return [

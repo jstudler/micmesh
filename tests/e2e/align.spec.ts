@@ -1,7 +1,9 @@
 import { expect, test } from "@playwright/test";
 import { unzipSync } from "fflate";
 import { gccPhat } from "../../src/align/correlate";
-import { collected, downloadBytes, hostSession, joinGuest, record, turnOnFirstChannel, wavInfo } from "./helpers";
+import { collected, downloadBytes, hostSession, joinGuest, record, turnOnFirstChannel, wavInfo, closeDevices } from "./helpers";
+
+test.afterEach(closeDevices);
 
 function decode24(wav: Uint8Array): Float32Array {
   const frames = (wav.length - 44) / 3;
@@ -20,10 +22,10 @@ function rms(samples: Float32Array): number {
 }
 
 test("host and guest recordings are aligned and exported as stems that line up", async ({ browser }) => {
-  const { host, code } = await hostSession(browser);
+  const { host } = await hostSession(browser);
   await host.addInitScript(() => delete (window as { showSaveFilePicker?: unknown }).showSaveFilePicker);
   await host.reload();
-  const guest = await joinGuest(browser, code);
+  const guest = await joinGuest(browser, host);
   // Both devices play the same file as their mic, each from where it opened it.
   await turnOnFirstChannel(host, "device-host");
   await turnOnFirstChannel(guest, "device-local");
@@ -47,15 +49,47 @@ test("host and guest recordings are aligned and exported as stems that line up",
   await guestRow.getByRole("button", { name: "Reset to auto" }).click();
   await expect(offset).toHaveValue(auto.toFixed(2));
 
+  // Dragging the clip later on the timeline moves it later.
+  const lane = guestRow.getByLabel("Track waveform");
+  const box = (await lane.boundingBox())!;
+  await host.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await host.mouse.down();
+  await host.mouse.move(box.x + box.width / 2 + 40, box.y + box.height / 2, { steps: 5 });
+  await host.mouse.up();
+  await expect(guestRow).toHaveAttribute("data-source", "manual");
+  expect(Number(await offset.inputValue())).toBeGreaterThan(auto + 1);
+  await guestRow.getByRole("button", { name: "Reset to auto" }).click();
+  await expect(offset).toHaveValue(auto.toFixed(2));
+
+  // Normalize sets a virtual gain; the recordings stay untouched.
+  await panel.getByRole("button", { name: "Normalize all" }).click();
+  await expect(guestRow).not.toHaveAttribute("data-gain-db", "0", { timeout: 30_000 });
+  const guestGain = Number(await guestRow.getAttribute("data-gain-db"));
+  expect(Number.isFinite(guestGain)).toBe(true);
+  await expect(guestRow.getByRole("textbox", { name: "Gain (dB)" })).toHaveValue(guestGain.toFixed(1));
+  const guestId = (await guestRow.getAttribute("data-testid"))!.replace("align-track-", "");
+
   const [download] = await Promise.all([host.waitForEvent("download"), panel.getByRole("button", { name: "Aligned stems ↓" }).click()]);
   expect(download.suggestedFilename()).toMatch(/\(aligned\)\.zip$/);
   const files = unzipSync(new Uint8Array(await downloadBytes(download)));
   const project = JSON.parse(new TextDecoder().decode(files["project.json"])) as {
     tracks: { file: string }[];
-    aligned: { projectRate: number; frames: number; tracks: { offsetMs: number }[] };
+    aligned: { projectRate: number; frames: number; tracks: { trackId: string; offsetMs: number; gainDb: number }[] };
   };
   expect(project.aligned.projectRate).toBe(48_000);
   expect(project.tracks).toHaveLength(2);
+  expect(project.aligned.tracks.find((track) => track.trackId === guestId)?.gainDb).toBe(guestGain);
+
+  // DAW projects next to the stems, referencing them by relative path.
+  const names = Object.keys(files);
+  for (const extension of [".als", ".rpp", ".sesx", ".lof"]) expect(names.filter((name) => name.endsWith(extension))).toHaveLength(1);
+  const als = files[names.find((name) => name.endsWith(".als"))!];
+  expect([als[0], als[1]]).toEqual([0x1f, 0x8b]);
+  const rpp = new TextDecoder().decode(files[names.find((name) => name.endsWith(".rpp"))!]);
+  for (const { file } of project.tracks) {
+    expect(file).toMatch(/^stems\//);
+    expect(rpp).toContain(file);
+  }
 
   const stems = project.tracks.map(({ file }) => {
     const info = wavInfo(Buffer.from(files[file]));

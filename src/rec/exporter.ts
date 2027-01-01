@@ -1,10 +1,12 @@
 import { downloadZip } from "client-zip";
 import { alignRequest } from "../align/client";
-import { driftPpm, effectiveMapping, offsetMs, type TakeAlignment } from "../align/model";
+import { alignmentToDaw, STEMS_DIR, stemFileNames } from "../align/daw";
+import { dbToGain, driftPpm, effectiveMapping, offsetMs, roomOf, trackName, type TakeAlignment } from "../align/model";
 import { EXPORTS_DIR } from "../align/protocol";
+import { dawFiles } from "../export/daw";
 import { directory, readFile, removePath } from "../store/opfs";
 import { downloadBlob, safeFileName, trackFileName, trackWav } from "./recorder";
-import type { TrackManifest, TrackRoot } from "./types";
+import { liveChannelsOf, type TrackManifest, type TrackRoot } from "./types";
 
 export type ExportTrack = { root: TrackRoot; manifest: TrackManifest };
 
@@ -76,7 +78,8 @@ export async function exportTrackWav(track: ExportTrack) {
 }
 
 // Every included track rendered onto one timeline at the project rate: the
-// stems start together and line up in any DAW.
+// stems start together and line up in any DAW. Virtual gain and polarity are
+// applied to the stems; project files for common DAWs reference them.
 export async function exportAlignedZip(
   takeName: string,
   tracks: ExportTrack[],
@@ -84,12 +87,15 @@ export async function exportAlignedZip(
   window: { start: number; frames: number },
   extra: Record<string, unknown>,
   onProgress?: (fraction: number, label: string) => void,
+  // Lane index of each track (picks its colour).
+  lanes: number[] = tracks.map((_, index) => index),
 ) {
-  const names = uniqueNames(tracks);
+  const label = (manifest: TrackManifest) => `${manifest.deviceName} · ${manifest.channelName}`;
+  const names = stemFileNames(tracks.map(({ manifest }) => trackName(alignment, manifest.trackId, label(manifest))));
   const placed = tracks.map((track, index) => {
     const entry = alignment.tracks[track.manifest.trackId];
     const mapping = track.manifest.trackId === alignment.referenceTrackId ? { a: 0, b: 1 } : effectiveMapping(entry);
-    return { ...track, mapping, gain: entry?.polarity ?? 1, file: names[index] };
+    return { ...track, mapping, gain: (entry?.polarity ?? 1) * dbToGain(entry?.gainDb), file: names[index] };
   });
   const dir = [EXPORTS_DIR, alignment.takeId];
   await removePath(dir);
@@ -98,7 +104,8 @@ export async function exportAlignedZip(
       { type: "render", takeId: alignment.takeId, tracks: placed, start: window.start, frames: window.frames, rate: alignment.projectRate },
       onProgress,
     );
-    const project = projectJson(takeName, tracks, names, {
+    const paths = names.map((name) => `${STEMS_DIR}/${name}`);
+    const project = projectJson(takeName, tracks, paths, {
       ...extra,
       aligned: {
         projectRate: alignment.projectRate,
@@ -106,23 +113,48 @@ export async function exportAlignedZip(
         referenceTrackId: alignment.referenceTrackId,
         // Reference seconds at the first sample of every stem.
         timelineStart: window.start,
-        tracks: placed.map(({ manifest, mapping, gain }) => ({
-          trackId: manifest.trackId,
-          offsetMs: offsetMs(mapping),
-          driftPpm: driftPpm(mapping),
-          polarity: gain,
-          auto: alignment.tracks[manifest.trackId]?.auto,
-          manual: Boolean(alignment.tracks[manifest.trackId]?.manual),
-        })),
+        rooms: alignment.rooms,
+        tracks: placed.map(({ manifest, mapping }) => {
+          const entry = alignment.tracks[manifest.trackId];
+          return {
+            trackId: manifest.trackId,
+            name: trackName(alignment, manifest.trackId, label(manifest)),
+            offsetMs: offsetMs(mapping),
+            driftPpm: driftPpm(mapping),
+            polarity: entry?.polarity ?? 1,
+            // Already applied to the stem.
+            gainDb: entry?.gainDb ?? 0,
+            mute: entry?.mute === true,
+            room: roomOf(alignment, manifest.deviceId),
+            auto: entry?.auto,
+            manual: Boolean(entry?.manual),
+          };
+        }),
       },
     });
+    const daw = dawFiles(
+      alignmentToDaw(
+        takeName,
+        tracks.map(({ manifest }, index) => ({
+          trackId: manifest.trackId,
+          label: label(manifest),
+          // Auto-mono stereo tracks render as mono stems.
+          channels: liveChannelsOf(manifest).length,
+          file: names[index],
+          lane: lanes[index] ?? index,
+        })),
+        alignment,
+        window.frames,
+      ),
+    );
     const folder = await directory(dir);
     async function* files() {
       yield { name: "project.json", input: JSON.stringify(project, null, 2), lastModified: new Date() };
-      for (const name of names) {
+      for (const file of daw) yield { name: file.path, input: file.data, lastModified: new Date() };
+      for (const [index, name] of names.entries()) {
         const file = folder ? await readFile(folder, name) : undefined;
         if (!file) throw new Error(`Rendered stem ${name} is missing.`);
-        yield { name, input: file, lastModified: new Date() };
+        yield { name: paths[index], input: file, lastModified: new Date() };
       }
     }
     await saveResponse(downloadZip(files()), safeFileName(`${takeName} (aligned).zip`), "application/zip", ".zip");

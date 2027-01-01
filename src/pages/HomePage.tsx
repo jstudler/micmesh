@@ -1,13 +1,13 @@
 import { useState, type FormEvent } from "react";
 import { Layout } from "../Layout";
 import { navigate } from "../router";
-import { CODE_LENGTH, isValidCode, normalizeCode } from "../../shared/protocol";
-import { loadHostRoom } from "../net/storage";
+import { CODE_LENGTH, formatCodeInput, isValidCode, normalizeCode } from "../../shared/protocol";
+import { loadHostSession } from "../net/storage";
 
 export function HomePage() {
   const [code, setCode] = useState("");
   const [error, setError] = useState("");
-  const savedRoom = loadHostRoom();
+  const savedSession = loadHostSession();
 
   const join = (event: FormEvent) => {
     event.preventDefault();
@@ -53,7 +53,7 @@ export function HomePage() {
             </div>
           </div>
           <span className="art-label label-one">01 / HOST</span>
-          <span className="art-label label-two">02 / ROOM</span>
+          <span className="art-label label-two">02 / DEVICES</span>
           <span className="art-label label-three">03 / TAKE</span>
         </div>
       </section>
@@ -75,7 +75,7 @@ export function HomePage() {
               mixes. Other devices join with a QR code or a code.
             </p>
             <button className="button button-primary" type="button" onClick={() => navigate("/host")}>
-              {savedRoom ? "Resume hosting" : "Host a session"}
+              {savedSession ? "Resume hosting" : "Host a session"}
               <span aria-hidden="true">→</span>
             </button>
           </div>
@@ -94,12 +94,14 @@ export function HomePage() {
               className="text-input code-input"
               value={code}
               onChange={(event) => {
-                setCode(event.target.value.toUpperCase());
+                setCode(formatCodeInput(event.target.value));
                 setError("");
               }}
               placeholder="ABC-DEF"
               autoComplete="off"
               autoCapitalize="characters"
+              inputMode="text"
+              enterKeyHint="go"
               spellCheck={false}
               maxLength={CODE_LENGTH + 2}
             />

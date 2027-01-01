@@ -8,6 +8,7 @@ import {
   MANIFEST_FILE,
   SEGMENT_SECONDS,
   TRACKS_DIR,
+  autoMonoChannels,
   segmentName,
   trackLockName,
   type MarkKind,
@@ -87,7 +88,7 @@ scope.onmessage = async (event) => {
       ...base,
       format: "pcm-s24le",
       sampleRate: 48_000,
-      channels: 1,
+      channels: event.data.channels === 2 ? 2 : 1,
       segments,
       frames: 0,
       bytes: 0,
@@ -114,6 +115,8 @@ scope.onmessage = async (event) => {
     let lastFlush = wallNow();
     let lastProgress = 0;
     let nextTimingFrame = 0;
+    // Highest absolute sample per channel over the take, for auto-mono.
+    let peaks: number[] = [];
     // Audio messages are handled one at a time; awaits inside must not interleave.
     let chain = Promise.resolve();
 
@@ -135,6 +138,7 @@ scope.onmessage = async (event) => {
     const handle = async (data: AudioMessage) => {
       if (data.type === "format") {
         manifest.channels = data.channels;
+        peaks = new Array<number>(data.channels).fill(0);
         manifest.sampleRate = data.sampleRate;
         segmentFrames = SEGMENT_SECONDS * data.sampleRate;
         await writeManifest();
@@ -150,6 +154,14 @@ scope.onmessage = async (event) => {
           segment.handle.truncate(0);
         }
         const pcm = toPcm24(data.planes);
+        data.planes.forEach((plane, channel) => {
+          let peak = peaks[channel] ?? 0;
+          for (let i = 0; i < plane.length; i++) {
+            const value = Math.abs(plane[i]);
+            if (value > peak) peak = value;
+          }
+          peaks[channel] = peak;
+        });
         segment.bytes += segment.handle.write(pcm, { at: segment.bytes });
         segment.crc = crc32(pcm, segment.crc);
         segment.frames += data.planes[0].length;
@@ -170,6 +182,8 @@ scope.onmessage = async (event) => {
         manifest.gaps = data.gaps;
         timing.push([manifest.frames, wallNow()]);
         await closeSegment();
+        const live = autoMonoChannels(peaks);
+        if (live) manifest.liveChannels = live;
         manifest.state = "complete";
         manifest.stoppedAt = wallNow();
         await writeManifest();

@@ -4,8 +4,8 @@ import { finalizeStaleTracks, listTracks, readManifest, trackWav } from "../../s
 import { TRACKS_DIR, segmentName, type StartMessage, type TrackManifest, type WorkerEvent } from "../../src/rec/types";
 import { toPcm24 } from "../../src/rec/wav";
 import { crc32 } from "../../src/store/crc32";
-import { clearAll, directory, readFile, removePath } from "../../src/store/opfs";
-import { writeFile } from "../../src/store/writer";
+import { CleanupError, clearAll, directory, readFile, removePath } from "../../src/store/opfs";
+import { setWriterFactory, writeFile } from "../../src/store/writer";
 import { sine, until } from "../helpers/tracks";
 
 const RATE = 8000;
@@ -21,6 +21,67 @@ describe("OPFS storage", () => {
     expect(await (await readFile(dir!, "c.txt"))!.text()).toBe("2nd");
     await removePath(["a"]);
     expect(await directory(["a"])).toBeUndefined();
+    // Already gone is fine.
+    await removePath(["a"]);
+  });
+
+  it("reports storage failures instead of treating them as missing data", async () => {
+    await writeFile(["a", "c.txt"], "x");
+    const proto = FileSystemDirectoryHandle.prototype;
+    const original = proto.getDirectoryHandle;
+    proto.getDirectoryHandle = () => Promise.reject(new DOMException("disk on fire", "InvalidStateError"));
+    try {
+      await expect(directory(["a"])).rejects.toThrow("disk on fire");
+    } finally {
+      proto.getDirectoryHandle = original;
+    }
+    const dir = await directory(["a"]);
+    const getFile = proto.getFileHandle;
+    proto.getFileHandle = () => Promise.reject(new DOMException("denied", "NotAllowedError"));
+    try {
+      await expect(readFile(dir!, "c.txt")).rejects.toThrow("denied");
+    } finally {
+      proto.getFileHandle = getFile;
+    }
+    expect(await readFile(dir!, "missing.txt")).toBeUndefined();
+  });
+
+  it("finishes a cleanup and reports what it could not delete", async () => {
+    await writeFile(["keep", "x.txt"], "x");
+    await writeFile(["gone", "y.txt"], "y");
+    const proto = FileSystemDirectoryHandle.prototype;
+    const original = proto.removeEntry;
+    proto.removeEntry = function (this: FileSystemDirectoryHandle, name: string, options?: FileSystemRemoveOptions) {
+      if (name === "keep") return Promise.reject(new DOMException("locked", "NoModificationAllowedError"));
+      return original.call(this, name, options);
+    };
+    let error: unknown;
+    try {
+      await clearAll();
+    } catch (caught) {
+      error = caught;
+    } finally {
+      proto.removeEntry = original;
+    }
+    expect(error).toBeInstanceOf(CleanupError);
+    expect((error as CleanupError).failed).toEqual(["keep"]);
+    expect((error as CleanupError).message).toMatch(/1 of 2/);
+    expect(await directory(["gone"])).toBeUndefined();
+    expect(await directory(["keep"])).toBeDefined();
+    await expect(removePath(["keep"])).resolves.toBeUndefined();
+  });
+
+  it("fails pending writes when the writer worker crashes, then recovers", async () => {
+    const crashing = URL.createObjectURL(new Blob(["onmessage = () => { throw new Error('boom'); };"], { type: "text/javascript" }));
+    setWriterFactory(() => new Worker(crashing));
+    try {
+      await expect(writeFile(["w", "a.txt"], "a")).rejects.toThrow(/Storage writer stopped/);
+    } finally {
+      setWriterFactory();
+      URL.revokeObjectURL(crashing);
+    }
+    await writeFile(["w", "a.txt"], "ok");
+    expect(await (await readFile((await directory(["w"]))!, "a.txt"))!.text()).toBe("ok");
   });
 });
 

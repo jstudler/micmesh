@@ -15,6 +15,7 @@ const MAX_CHANNELS = 2;
 class CaptureProcessor extends AudioWorkletProcessor {
   private out: MessagePort | undefined;
   private channels = 0;
+  private formatSent = false;
   private buffers: Float32Array[] = [];
   private filled = 0;
   private batchFrame = 0;
@@ -23,8 +24,11 @@ class CaptureProcessor extends AudioWorkletProcessor {
   private stopped = false;
   private silence: Float32Array[] = [];
 
-  constructor() {
+  // `channels` fixes the track's layout up front; otherwise the first block decides.
+  constructor(options?: { processorOptions?: { channels?: unknown } }) {
     super();
+    const wanted = options?.processorOptions?.channels;
+    if (wanted === 1 || wanted === 2) this.channels = wanted;
     this.port.onmessage = (event: MessageEvent<{ type: string; port?: MessagePort }>) => {
       if (event.data.type === "port") {
         this.out = event.data.port;
@@ -42,13 +46,14 @@ class CaptureProcessor extends AudioWorkletProcessor {
     if (!this.out) return true;
     if (!input || input.length === 0) {
       // No source connected (mic recovering): record silence so the take's timeline stays continuous.
-      if (!this.channels) return true;
+      if (!this.formatSent) return true;
       if (!this.silence.length) this.silence = [new Float32Array(128)];
       input = this.silence;
     }
 
-    if (!this.channels) {
-      this.channels = Math.min(MAX_CHANNELS, input.length);
+    if (!this.formatSent) {
+      this.formatSent = true;
+      this.channels ||= Math.min(MAX_CHANNELS, input.length);
       this.allocate();
       this.out.postMessage({ type: "format", channels: this.channels, sampleRate, startFrame: currentFrame });
     }
@@ -61,6 +66,7 @@ class CaptureProcessor extends AudioWorkletProcessor {
 
     if (this.filled + frames > BATCH_FRAMES) this.flush();
     if (this.filled === 0) this.batchFrame = currentFrame;
+    // An idle bus delivers one silent channel; reuse it for every channel.
     for (let channel = 0; channel < this.channels; channel++) {
       this.buffers[channel].set(input[Math.min(channel, input.length - 1)], this.filled);
     }

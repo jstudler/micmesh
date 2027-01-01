@@ -1,4 +1,5 @@
 import type { SignalPayload } from "../../shared/protocol";
+import { sdpFingerprints } from "../../shared/identity";
 
 export type LinkState = "connecting" | "connected" | "disconnected" | "failed" | "closed";
 
@@ -27,9 +28,7 @@ const FILES_LOW_WATER = 256 * 1024;
 function isPrivateAddress(address: string | undefined): boolean {
   if (!address) return false;
   return (
-    address.endsWith(".local") ||
-    /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(address) ||
-    /^f[cd]|^fe80/i.test(address)
+    address.endsWith(".local") || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(address) || /^f[cd]|^fe80/i.test(address)
   );
 }
 
@@ -78,8 +77,19 @@ export class PeerLink {
     this.sendDescription();
   }
 
-  async handleSignal(data: SignalPayload) {
-    if (this.closed || "restart" in data || data.linkId !== this.linkId) return;
+  // Never rejects: a description WebRTC refuses (or a link closed meanwhile)
+  // returns false and the link stays as it was.
+  async handleSignal(data: SignalPayload): Promise<boolean> {
+    try {
+      await this.applySignal(data);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async applySignal(data: SignalPayload) {
+    if (this.closed || typeof data !== "object" || data === null || "restart" in data || data.linkId !== this.linkId) return;
     if ("description" in data) {
       await this.pc.setRemoteDescription(data.description);
       for (const candidate of this.pendingCandidates.splice(0)) {
@@ -149,29 +159,36 @@ export class PeerLink {
     if (!pair) {
       stats.forEach((report) => {
         // Firefox marks the active pair with `selected` instead of a transport link.
-        if (report.type === "candidate-pair" && report.state === "succeeded" &&
-            (report.nominated || (report as { selected?: boolean }).selected)) {
+        if (
+          report.type === "candidate-pair" &&
+          report.state === "succeeded" &&
+          (report.nominated || (report as { selected?: boolean }).selected)
+        ) {
           pair ??= report as RTCIceCandidatePairStats;
         }
       });
     }
     if (!pair) return undefined;
-    const local = stats.get(pair.localCandidateId) as
-      | { candidateType?: string; address?: string; protocol?: string }
-      | undefined;
-    const remote = stats.get(pair.remoteCandidateId) as
-      | { candidateType?: string; address?: string }
-      | undefined;
+    const local = stats.get(pair.localCandidateId) as { candidateType?: string; address?: string; protocol?: string } | undefined;
+    const remote = stats.get(pair.remoteCandidateId) as { candidateType?: string; address?: string } | undefined;
     const localType = local?.candidateType ?? "?";
     const remoteType = remote?.candidateType ?? "?";
     let kind: RouteKind = "unknown";
     if (localType === "relay" || remoteType === "relay") kind = "relayed";
-    else if (
-      (localType === "host" || isPrivateAddress(local?.address)) &&
-      (remoteType === "host" || isPrivateAddress(remote?.address))
-    ) kind = "lan";
+    else if ((localType === "host" || isPrivateAddress(local?.address)) && (remoteType === "host" || isPrivateAddress(remote?.address)))
+      kind = "lan";
     else if (localType !== "?" && remoteType !== "?") kind = "internet";
     return { kind, local: localType, remote: remoteType, protocol: local?.protocol ?? "?" };
+  }
+
+  // DTLS fingerprints of the offer and the answer, as this side applied them.
+  fingerprints(): { offer: string; answer: string } | undefined {
+    const local = this.pc.localDescription;
+    const remote = this.pc.remoteDescription;
+    if (!local || !remote) return undefined;
+    const offer = local.type === "offer" ? local : remote;
+    const answer = local.type === "answer" ? local : remote;
+    return { offer: sdpFingerprints(offer.sdp), answer: sdpFingerprints(answer.sdp) };
   }
 
   close() {

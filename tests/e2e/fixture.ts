@@ -4,8 +4,15 @@ import { fileURLToPath } from "node:url";
 import { performance, record } from "../helpers/synth";
 
 // The e2e dev server has its own port so it never collides with `npm run dev`.
-export const E2E_PORT = 5183;
+// Override with E2E_PORT to run several suites side by side.
+export const E2E_PORT = Number(process.env.E2E_PORT ?? 5183);
 export const E2E_ORIGIN = `http://localhost:${E2E_PORT}`;
+// A second server with a tight join limit, for the rate-limit tests.
+export const LIMITED_PORT = E2E_PORT + 100;
+export const LIMITED_ORIGIN = `http://localhost:${LIMITED_PORT}`;
+// The production build behind `vite preview`.
+export const PROD_PORT = E2E_PORT + 200;
+export const PROD_ORIGIN = `http://localhost:${PROD_PORT}`;
 
 // Played by Chromium as the microphone of every device in the "align"
 // project: irregular hits that never repeat, so there is exactly one way to

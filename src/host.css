@@ -1,0 +1,171 @@
+/* Host tabs, overlays, approvals and session list. */
+
+.tab-bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  gap: 4px;
+  margin: 18px 0 20px;
+  padding: 4px;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+}
+
+.tab {
+  flex: 1 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 999px;
+  color: var(--muted);
+  background: transparent;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.tab[aria-selected="true"] {
+  color: #10120f;
+  background: var(--green);
+}
+
+.tab-badge {
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: #10120f;
+  background: #f3a76b;
+  font-size: 0.7rem;
+}
+
+.tab-badge-rec {
+  color: #fff;
+  background: #e5484d;
+}
+
+.overlay-bar {
+  position: sticky;
+  top: 56px;
+  z-index: 4;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  border: 1px solid #f3a76b;
+  border-radius: 14px;
+  background: #241d16;
+}
+
+.overlay-bar p {
+  margin: 0;
+}
+
+.overlay-bar-warn {
+  top: 8px;
+  border-color: #e5484d;
+  background: #2a1617;
+}
+
+.approval-prompt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin: 8px 0;
+  padding: 10px 12px;
+  border: 1px solid #f3a76b;
+  border-radius: 12px;
+  background: #241d16;
+}
+
+.approval-prompt p {
+  margin: 0;
+}
+
+.button-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.safety-code {
+  font-family: var(--mono);
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+}
+
+.key-id {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+}
+
+.session-list {
+  margin: 8px 0 12px;
+  padding: 0;
+  list-style: none;
+}
+
+.align-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.take-picker select {
+  min-width: 220px;
+}
+
+/* Lite host: phones get a compact single column. */
+@media (max-width: 760px) {
+  .tab {
+    padding: 0 12px;
+  }
+
+  .host-heading {
+    flex-wrap: wrap;
+  }
+
+  .take-picker select {
+    min-width: 0;
+    width: 100%;
+  }
+}
+
+/* Grid and flex children may shrink below their content (long links, codes). */
+.session-grid > *,
+[role="tabpanel"] > * {
+  min-width: 0;
+}
+
+.link-row {
+  flex-wrap: wrap;
+}
+
+.link-row code {
+  flex-basis: 12rem;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.take-single {
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}

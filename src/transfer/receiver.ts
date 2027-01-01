@@ -4,6 +4,7 @@ import type { ChannelMessage, HaveReply } from "../net/channel";
 import { directory, entries, readFile } from "../store/opfs";
 import { writeFile } from "../store/writer";
 import { FileAssembler, isValidTrackId } from "./frames";
+import { MAX_SEGMENTS, manifestProblem } from "./manifest";
 
 // What the host holds of one guest track.
 export type InboxTrack = {
@@ -20,9 +21,49 @@ export function isTrackComplete(track: InboxTrack): boolean {
 }
 
 export function receivedSegments(track: InboxTrack): number {
-  return track.manifest?.segments.filter((segment) => track.files.get(segmentName(segment.seq)) === segment.bytes)
-    .length ?? [...track.files.keys()].filter((name) => name !== MANIFEST_FILE).length;
+  return (
+    track.manifest?.segments.filter((segment) => track.files.get(segmentName(segment.seq)) === segment.bytes).length ??
+    [...track.files.keys()].filter((name) => name !== MANIFEST_FILE).length
+  );
 }
+
+// Segment files a track holds, or its manifest declares, whichever is more.
+function segmentCount(manifest: TrackManifest | undefined, files: Map<string, number>): number {
+  const stored = files.size - (files.has(MANIFEST_FILE) ? 1 : 0);
+  return Math.max(manifest?.segments.length ?? 0, stored);
+}
+
+// Sequence number of a segment file name, or undefined for the manifest.
+function segmentSeq(name: string): number | undefined {
+  return name === MANIFEST_FILE ? undefined : Number(name.slice(0, 6));
+}
+
+// What one guest may put on the host during a session, and the free space
+// guests can never use (so the host's own recording keeps room).
+export type ReceiverLimits = {
+  tracksPerDevice: number;
+  // Declared or stored segments over all of a device's tracks, so many tiny
+  // segments can't flood the index even within the byte limit.
+  segmentsPerDevice: number;
+  bytesPerDevice: number;
+  queuedBytesPerDevice: number;
+  reserveBytes: number;
+  reserveFraction: number;
+};
+
+export const DEFAULT_LIMITS: ReceiverLimits = {
+  tracksPerDevice: 256,
+  segmentsPerDevice: 34_560,
+  bytesPerDevice: 16 * 1024 ** 3,
+  queuedBytesPerDevice: 64 * 1024 ** 2,
+  reserveBytes: 512 * 1024 ** 2,
+  reserveFraction: 0.05,
+};
+
+export type SpaceEstimate = { usage?: number; quota?: number };
+const SPACE_CACHE_MS = 5_000;
+
+export const HOST_FULL = "Host storage is full.";
 
 // Host side of uploads: checks and stores files from guests in inbox/ and
 // answers "what do you have" so guests can resume after any interruption.
@@ -35,9 +76,21 @@ export class Receiver {
   private queues = new Map<string, Promise<unknown>>();
   // Only tracks of the host's current session are accepted.
   sessionCode?: string;
+  // Set when the inbox on disk could not be read; nothing is lost, but the
+  // collection view is incomplete.
+  loadError?: string;
+  private queued = new Map<string, number>();
+  private space?: { at: number; estimate: SpaceEstimate; written: number };
+  private limits: ReceiverLimits;
+  private estimate: () => Promise<SpaceEstimate>;
 
-  constructor() {
-    this.loaded = this.load().catch(() => undefined);
+  constructor(options: { limits?: Partial<ReceiverLimits>; estimate?: () => Promise<SpaceEstimate> } = {}) {
+    this.limits = { ...DEFAULT_LIMITS, ...options.limits };
+    this.estimate = options.estimate ?? (async () => (await navigator.storage?.estimate?.()) ?? {});
+    this.loaded = this.load().catch((error: unknown) => {
+      this.loadError = `Could not read received recordings: ${error instanceof Error ? error.message : String(error)}`;
+      this.emit();
+    });
   }
 
   subscribe(listener: () => void): () => void {
@@ -97,9 +150,21 @@ export class Receiver {
       reply({ t: "got", trackId, name, ok: false, error: file.error });
       return;
     }
+    const size = file.data.length;
+    const queued = this.queued.get(peerId) ?? 0;
+    if (queued + size > this.limits.queuedBytesPerDevice) {
+      reply({ t: "got", trackId, name, ok: false, error: "Host is busy; send again." });
+      return;
+    }
+    this.queued.set(peerId, queued + size);
     const previous = this.queues.get(trackId) ?? this.loaded;
     const next = previous
       .then(() => this.store(peerId, trackId, name, file.data))
+      .finally(() => {
+        const left = (this.queued.get(peerId) ?? size) - size;
+        if (left > 0) this.queued.set(peerId, left);
+        else this.queued.delete(peerId);
+      })
       .then(
         () => {
           const track = this.tracks.get(trackId);
@@ -135,16 +200,66 @@ export class Receiver {
     let manifest: TrackManifest | undefined;
     if (name === MANIFEST_FILE) {
       manifest = JSON.parse(new TextDecoder().decode(data)) as TrackManifest;
-      if (manifest?.v !== 1 || manifest.trackId !== trackId) throw new Error("Bad manifest.");
+      const problem = manifestProblem(manifest, trackId);
+      if (problem) throw new Error(problem);
+      if (existing?.manifest?.segments.length && existing.manifest.channels !== manifest.channels) {
+        throw new Error("Track layout changed.");
+      }
       if (manifest.deviceId !== peerId) throw new Error("Track belongs to another device.");
       if (this.sessionCode && manifest.sessionCode !== this.sessionCode) throw new Error("Track is from another session.");
+    } else {
+      const seq = segmentSeq(name)!;
+      // A finished manifest lists every segment; anything else is not part of the track.
+      const final = existing?.manifest && existing.manifest.state !== "recording" ? existing.manifest : undefined;
+      if (seq >= MAX_SEGMENTS || (final && seq >= final.segments.length)) throw new Error("Segment is not part of the track.");
     }
+    this.checkSegments(peerId, existing, name, manifest);
+    await this.checkRoom(peerId, existing, name, data.length);
     await writeFile([INBOX_DIR, trackId, name], data);
+    if (this.space) this.space.written += data.length;
     const track = existing ?? { files: new Map<string, number>() };
     track.peerId = peerId;
     if (manifest) track.manifest = manifest;
     track.files.set(name, data.length);
     this.tracks.set(trackId, track);
+  }
+
+  // Throws when this file would take a guest past its segment limit. Checked
+  // even when a file adds no bytes, since a rewritten manifest can declare more.
+  private checkSegments(peerId: string, existing: InboxTrack | undefined, name: string, manifest: TrackManifest | undefined) {
+    const files = existing?.files ?? new Map<string, number>();
+    const before = segmentCount(existing?.manifest, files);
+    const after = segmentCount(manifest ?? existing?.manifest, files.has(name) ? files : new Map([...files, [name, 0]]));
+    if (after <= before) return;
+    let total = 0;
+    for (const track of this.tracks.values()) {
+      if (track.peerId === peerId) total += segmentCount(track.manifest, track.files);
+    }
+    if (total - before + after > this.limits.segmentsPerDevice) throw new Error("Too many segments from this device.");
+  }
+
+  // Throws when this file would take a guest past its limits or eat into the
+  // host's free-space reserve.
+  private async checkRoom(peerId: string, existing: InboxTrack | undefined, name: string, size: number) {
+    const growth = size - (existing?.files.get(name) ?? 0);
+    if (growth <= 0) return;
+    let tracks = 0;
+    let bytes = 0;
+    for (const track of this.tracks.values()) {
+      if (track.peerId !== peerId) continue;
+      tracks += 1;
+      for (const fileSize of track.files.values()) bytes += fileSize;
+    }
+    if (!existing && tracks >= this.limits.tracksPerDevice) throw new Error("Too many tracks from this device.");
+    if (bytes + growth > this.limits.bytesPerDevice) throw new Error("This device reached its storage limit on the host.");
+    const now = Date.now();
+    if (!this.space || now - this.space.at > SPACE_CACHE_MS) {
+      this.space = { at: now, estimate: await this.estimate().catch(() => ({})), written: 0 };
+    }
+    const { usage, quota } = this.space.estimate;
+    if (usage === undefined || !quota) return;
+    const reserve = Math.max(this.limits.reserveBytes, quota * this.limits.reserveFraction);
+    if (usage + this.space.written + growth > quota - reserve) throw new Error(HOST_FULL);
   }
 
   // Rebuilds the index from disk, so a reloaded host keeps what it received.

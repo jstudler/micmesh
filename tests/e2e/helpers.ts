@@ -3,8 +3,16 @@ import { expect, type Browser, type BrowserContext, type Download, type Locator,
 export const CODE_PATTERN = /^[A-Z0-9]{3}-[A-Z0-9]{3}$/;
 
 // Every browser context is a separate device with its own storage.
+const devices: BrowserContext[] = [];
+
+// Closes the devices a test opened, so their microphones are released before the next test.
+export async function closeDevices() {
+  await Promise.all(devices.splice(0).map((context) => context.close().catch(() => undefined)));
+}
+
 export async function openDevice(browser: Browser, path: string): Promise<Page> {
   const context = await browser.newContext();
+  devices.push(context);
   const page = await context.newPage();
   page.on("dialog", (dialog) => void dialog.accept());
   await page.goto(path);
@@ -25,17 +33,48 @@ export async function hostSession(browser: Browser): Promise<{ host: Page; code:
   return { host, code: (await title.textContent())!.replace("-", "") };
 }
 
-export async function joinGuest(browser: Browser, code: string): Promise<Page> {
-  const guest = await openDevice(browser, `/join/${code}`);
+// The join link as shown on the host, including the `#h=` key pin.
+export async function joinPath(host: Page): Promise<string> {
+  if ((await host.getByRole("tablist").count()) > 0) await openTab(host, "Session");
+  const link = (await host.locator(".link-row code").getAttribute("title")) ?? "";
+  expect(link).toMatch(/\/join\/[A-Z0-9]{6}#h=[A-Za-z0-9_-]{43}$/);
+  const url = new URL(link);
+  return url.pathname + url.hash;
+}
+
+// Joins through the host's link and accepts the device on the host.
+export async function joinGuest(browser: Browser, host: Page, path?: string): Promise<Page> {
+  const guest = await openDevice(browser, path ?? (await joinPath(host)));
   await expect(guest.getByText("Connected to host")).toBeVisible({ timeout: 30_000 });
+  await acceptGuest(host);
+  await expect(guest.getByTestId("approval-wait")).toBeHidden();
+  await openTab(host, "Record");
   return guest;
+}
+
+export async function acceptGuest(host: Page) {
+  await openTab(host, "Session");
+  const prompt = host.getByRole("group", { name: /wants to join/ }).first();
+  await expect(prompt).toBeVisible();
+  await prompt.getByRole("button", { name: "Accept" }).click();
+  await expect(prompt).toBeHidden();
 }
 
 // Turns on the first channel of a device card.
 export async function turnOnFirstChannel(page: Page, deviceTestId: string) {
+  if (await page.getByRole("tablist").count()) await openTab(page, "Record");
   const card = page.getByTestId(deviceTestId);
-  await card.getByRole("button", { name: /Turn on|Allow microphone/ }).first().click();
-  await expect(card.getByRole("button", { name: "Turn off" }).first()).toBeVisible();
+  const on = card.getByRole("button", { name: "Turn off" }).first();
+  const failed = card.getByText("Could not start audio source");
+  await card
+    .getByRole("button", { name: /Turn on|Allow microphone/ })
+    .first()
+    .click();
+  // Chromium's fake mic now and then fails to open while other contexts start theirs;
+  // like a user, try once more.
+  await expect(on.or(failed).first()).toBeVisible();
+  if (await failed.isVisible()) await card.getByRole("button", { name: "Turn on" }).first().click();
+  await expect(on).toBeVisible();
 }
 
 export function guestCards(host: Page): Locator {
@@ -43,6 +82,7 @@ export function guestCards(host: Page): Locator {
 }
 
 export async function record(host: Page, seconds: number, guests: Page[] = []) {
+  await openTab(host, "Record");
   await host.getByRole("button", { name: "Start recording" }).click();
   for (const guest of guests) await expect(guest.getByText(/REC \d\d:\d\d/)).toBeVisible();
   await host.waitForTimeout(seconds * 1000);
@@ -69,4 +109,12 @@ export function wavInfo(wav: Buffer) {
   const dataBytes = wav.readUInt32LE(40);
   expect(wav.length).toBe(44 + dataBytes);
   return { channels, sampleRate, bits, frames: dataBytes / (channels * (bits / 8)) };
+}
+
+export type HostTab = "Session" | "Record" | "Align" | "Mix";
+
+export async function openTab(host: Page, name: HostTab) {
+  const tab = host.getByRole("tab", { name: new RegExp(`^${name}`) });
+  await tab.click();
+  await expect(tab).toHaveAttribute("aria-selected", "true");
 }

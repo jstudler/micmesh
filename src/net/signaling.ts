@@ -1,10 +1,12 @@
-import { CLOSE_REPLACED, type ClientMessage, type ServerMessage } from "../../shared/protocol";
+import { CLOSE_REPLACED, parseSignal, type ClientMessage, type ServerMessage } from "../../shared/protocol";
 
 export type SignalingStatus = "connecting" | "open" | "reconnecting" | "rejected" | "replaced" | "closed";
 
 type Options = {
   code: string;
   params: Record<string, string>;
+  // Signs the Worker's challenge with this device's key.
+  authenticate: (nonce: string) => Promise<string>;
   onMessage: (message: ServerMessage) => void;
   onStatus: (status: SignalingStatus) => void;
 };
@@ -49,7 +51,7 @@ export class SignalingClient {
     const { code, params } = this.options;
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     const query = new URLSearchParams(params).toString();
-    const socket = new WebSocket(`${scheme}://${location.host}/api/rooms/${code}/ws?${query}`);
+    const socket = new WebSocket(`${scheme}://${location.host}/api/sessions/${code}/ws?${query}`);
     this.socket = socket;
     this.options.onStatus(this.attempt === 0 ? "connecting" : "reconnecting");
 
@@ -70,7 +72,20 @@ export class SignalingClient {
       } catch {
         return;
       }
-      if (message.type === "error") this.rejected = true;
+      // Rate limits and a full session clear by themselves; every other error is final.
+      if (message.type === "error") this.rejected = message.code !== "rate-limited" && message.code !== "session-full";
+      if (message.type === "signal") {
+        // The Worker checks signals too; never hand a malformed one to WebRTC.
+        const data = parseSignal(message.data);
+        if (!data || typeof message.from !== "string") return;
+        message = { ...message, data };
+      }
+      if (message.type === "challenge") {
+        void this.options.authenticate(String(message.nonce)).then((sig) => {
+          if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "auth", sig } satisfies ClientMessage));
+        });
+        return;
+      }
       this.options.onMessage(message);
     });
 

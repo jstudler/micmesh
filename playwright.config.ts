@@ -1,5 +1,5 @@
 import { defineConfig, devices } from "@playwright/test";
-import { E2E_ORIGIN, E2E_PORT as PORT, PERFORMANCE_WAV } from "./tests/e2e/fixture";
+import { E2E_ORIGIN, E2E_PORT as PORT, LIMITED_ORIGIN, LIMITED_PORT, PERFORMANCE_WAV, PROD_ORIGIN, PROD_PORT } from "./tests/e2e/fixture";
 
 // Own port, started via vite directly: `cf dev` detaches its vite child, which
 // Playwright then cannot stop, and 5173 may be taken by a running dev server.
@@ -11,6 +11,8 @@ const FAKE_MEDIA = ["--use-fake-device-for-media-stream", "--use-fake-ui-for-med
 export default defineConfig({
   testDir: "tests/e2e",
   timeout: 120_000,
+  // A hung run (e.g. a stuck browser) ends itself instead of waiting for a human.
+  globalTimeout: 20 * 60_000,
   expect: { timeout: 15_000 },
   fullyParallel: false,
   workers: 1,
@@ -25,7 +27,7 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
-      testIgnore: /align\.spec\.ts/,
+      testIgnore: /(align|limits|prod)\.spec\.ts/,
       use: { ...devices["Desktop Chrome"], launchOptions: { args: FAKE_MEDIA } },
     },
     {
@@ -36,11 +38,43 @@ export default defineConfig({
         launchOptions: { args: [...FAKE_MEDIA, `--use-file-for-fake-audio-capture=${PERFORMANCE_WAV}`] },
       },
     },
+    {
+      // Rate limits, against their own server with a tight limit.
+      name: "limits",
+      testMatch: /limits\.spec\.ts/,
+      use: { baseURL: LIMITED_ORIGIN },
+    },
+    {
+      // The production build, with the security headers from public/_headers.
+      name: "prod",
+      testMatch: /prod\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"], baseURL: PROD_ORIGIN, launchOptions: { args: FAKE_MEDIA } },
+    },
   ],
-  webServer: {
-    command: `npx vite --port ${PORT} --strictPort`,
-    url: E2E_ORIGIN,
-    reuseExistingServer: !process.env.CI,
-    timeout: 120_000,
-  },
+  webServer: [
+    {
+      // Mode "e2e" turns the join rate limit off (see cloudflare.config.ts).
+      command: `npx vite --port ${PORT} --strictPort --mode e2e`,
+      url: E2E_ORIGIN,
+      reuseExistingServer: !process.env.CI,
+      env: { E2E_STATE: `.wrangler/e2e-${PORT}` },
+      timeout: 120_000,
+    },
+    {
+      // Mode "e2e-limit": 3 attempts, then one per 10 minutes.
+      command: `npx vite --port ${LIMITED_PORT} --strictPort --mode e2e-limit`,
+      url: LIMITED_ORIGIN,
+      // Fresh limiter state on every run.
+      reuseExistingServer: false,
+      env: { E2E_STATE: "memory" },
+      timeout: 120_000,
+    },
+    {
+      command: `npx vite build --mode e2e && npx vite preview --port ${PROD_PORT} --strictPort --mode e2e`,
+      url: PROD_ORIGIN,
+      reuseExistingServer: false,
+      env: { E2E_STATE: "memory" },
+      timeout: 180_000,
+    },
+  ],
 });

@@ -18,7 +18,8 @@ export function errorName(error: unknown): string {
 
 export async function openStream(deviceId: string | undefined, fallback: boolean): Promise<MediaStream> {
   const audio: MediaTrackConstraints = {
-    channelCount: { ideal: 2 },
+    // As many as the interface has, so any input can be picked (browsers may cap at 2).
+    channelCount: { ideal: 32 },
     echoCancellation: false,
     noiseSuppression: false,
     autoGainControl: false,

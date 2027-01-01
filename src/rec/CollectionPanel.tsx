@@ -1,7 +1,6 @@
 import { useState } from "react";
 import type { SessionTake } from "../net/storage";
 import { isTrackComplete, receivedSegments, type InboxTrack } from "../transfer/receiver";
-import { AlignPanel } from "./AlignPanel";
 import { exportTakeZip, exportTrackWav, type ExportTrack } from "./exporter";
 import { formatDuration, trackSummary } from "./TakesPanel";
 import type { TrackManifest } from "./types";
@@ -26,6 +25,7 @@ export function CollectionPanel({
   inbox,
   deviceNames,
   onDelete,
+  onAlign,
   recordingTakeId,
 }: {
   takes: CollectionTake[];
@@ -33,10 +33,10 @@ export function CollectionPanel({
   inbox: InboxTrack[];
   deviceNames: Record<string, string>;
   onDelete: (takeId: string, trackIds: { own: string[]; inbox: string[] }) => void;
+  onAlign: (takeId: string) => void;
   recordingTakeId?: string;
 }) {
   const [busy, setBusy] = useState("");
-  const [aligning, setAligning] = useState<string>();
 
   return (
     <div className="device-card takes-card" data-testid="collection-panel">
@@ -72,10 +72,9 @@ export function CollectionPanel({
                     <button
                       className="button button-secondary button-inline"
                       type="button"
-                      aria-pressed={aligning === take.takeId}
                       disabled={live || ready.length < 2 || ready.some((row) => row.manifest?.state === "recording")}
                       title={ready.length < 2 ? "Needs at least two collected tracks." : undefined}
-                      onClick={() => setAligning((current) => (current === take.takeId ? undefined : take.takeId))}
+                      onClick={() => onAlign(take.takeId)}
                     >
                       Align
                     </button>
@@ -143,17 +142,6 @@ export function CollectionPanel({
                     </li>
                   ))}
                 </ul>
-                {aligning === take.takeId && !live && (
-                  <AlignPanel
-                    key={`${take.takeId}:${ready.map((row) => row.key).join(",")}`}
-                    takeId={take.takeId}
-                    takeName={take.name}
-                    tracks={ready.map((row) => row.export!)}
-                    clocks={take.session}
-                    extra={take.session ? { session: take.session } : {}}
-                    onClose={() => setAligning(undefined)}
-                  />
-                )}
               </li>
             );
           })}

@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { readManifest, saveManifest, trackWav } from "../../src/rec/recorder";
 import { INBOX_DIR, TRACKS_DIR, type TrackManifest } from "../../src/rec/types";
 import { clearAll } from "../../src/store/opfs";
-import { decodeFrame } from "../../src/transfer/frames";
-import { Receiver, isTrackComplete } from "../../src/transfer/receiver";
+import { decodeFrame, fileFrames } from "../../src/transfer/frames";
+import { HOST_FULL, Receiver, isTrackComplete, type ReceiverLimits, type SpaceEstimate } from "../../src/transfer/receiver";
 import { Uploader, type UploadStatus } from "../../src/transfer/uploader";
 import { FakeLink } from "../helpers/fakeLink";
 import { until, writeTrack } from "../helpers/tracks";
@@ -30,8 +30,8 @@ function connect(receiver: Receiver, sessionCode = SESSION) {
   return { link, uploader, statuses, last };
 }
 
-function hostReceiver() {
-  const receiver = new Receiver();
+function hostReceiver(limits: Partial<ReceiverLimits> = {}, estimate?: () => Promise<SpaceEstimate>) {
+  const receiver = new Receiver({ limits, estimate: estimate ?? (async () => ({})) });
   receiver.sessionCode = SESSION;
   return receiver;
 }
@@ -149,5 +149,93 @@ describe("upload and collection", () => {
     const inbox = reloaded.get(track.trackId);
     expect(inbox && isTrackComplete(inbox)).toBe(true);
     expect(inbox?.peerId).toBe(GUEST);
+  });
+});
+
+describe("host storage limits", () => {
+  const BYTES = SEGMENTS.reduce((sum, frames) => sum + frames * 3, 0);
+
+  it("caps the number of tracks one device may send", async () => {
+    const first = await guestTrack();
+    const second = await guestTrack({ trackId: "take-1.guest000.ch2.bbbbbb", channelId: "ch2" });
+    const receiver = hostReceiver({ tracksPerDevice: 1 });
+    const { uploader, last } = connect(receiver);
+    uploader.kick();
+    await until(() => last(first.trackId)?.confirmed && last(second.trackId)?.error);
+    expect(last(second.trackId)?.error).toBe("Too many tracks from this device.");
+    expect(receiver.get(second.trackId)).toBeUndefined();
+  });
+
+  it("caps the bytes one device may store", async () => {
+    const track = await guestTrack();
+    const receiver = hostReceiver({ bytesPerDevice: BYTES - 1 });
+    const { uploader, last } = connect(receiver);
+    uploader.kick();
+    await until(() => last(track.trackId)?.error);
+    expect(last(track.trackId)?.error).toBe("This device reached its storage limit on the host.");
+    expect(isTrackComplete(receiver.get(track.trackId)!)).toBe(false);
+  });
+
+  it("caps the segments one device may store across its tracks", async () => {
+    const track = await guestTrack();
+    const receiver = hostReceiver({ segmentsPerDevice: SEGMENTS.length - 1 });
+    const { uploader, last } = connect(receiver);
+    uploader.kick();
+    await until(() => last(track.trackId)?.error);
+    expect(last(track.trackId)?.error).toBe("Too many segments from this device.");
+    expect(receiver.get(track.trackId)?.files.size ?? 0).toBeLessThan(SEGMENTS.length);
+  });
+
+  it("refuses segment files outside the track", async () => {
+    const track = await guestTrack();
+    const receiver = hostReceiver();
+    const { uploader, last } = connect(receiver);
+    uploader.kick();
+    await until(() => last(track.trackId)?.confirmed);
+
+    // A hostile guest sends extra tiny segments: past the finished manifest, and past any manifest's cap.
+    const replies: { name?: string; ok?: boolean; error?: string }[] = [];
+    const send = (trackId: string, name: string) => {
+      for (const frame of fileFrames(trackId, name, new Uint8Array(3))) {
+        const buffer = frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength) as ArrayBuffer;
+        receiver.binary(GUEST, buffer, (message) => replies.push(message as (typeof replies)[number]));
+      }
+    };
+    send(track.trackId, "000003.pcm");
+    send("take-1.guest000.ch9.cccccc", "017280.pcm");
+    await until(() => replies.length === 2);
+    expect(replies.map(({ name, ok, error }) => [name, ok, error])).toEqual([
+      ["000003.pcm", false, "Segment is not part of the track."],
+      ["017280.pcm", false, "Segment is not part of the track."],
+    ]);
+    expect(receiver.get(track.trackId)!.files.has("000003.pcm")).toBe(false);
+    expect(receiver.get("take-1.guest000.ch9.cccccc")).toBeUndefined();
+  });
+
+  it("keeps a free-space reserve guests cannot use", async () => {
+    const track = await guestTrack();
+    // Room for the first segment only once the reserve is set aside.
+    const quota = 1_000_000_000;
+    const reserve = quota - SEGMENTS[0] * 3 - 10;
+    const receiver = hostReceiver({ reserveBytes: reserve }, async () => ({ usage: 0, quota }));
+    const { uploader, last } = connect(receiver);
+    uploader.kick();
+    await until(() => last(track.trackId)?.error);
+    expect(last(track.trackId)?.error).toBe(HOST_FULL);
+    expect(receiver.get(track.trackId)?.files.size).toBe(1);
+  });
+
+  it("reports an unreadable inbox instead of showing it as empty", async () => {
+    const proto = FileSystemDirectoryHandle.prototype;
+    const original = proto.getDirectoryHandle;
+    proto.getDirectoryHandle = () => Promise.reject(new DOMException("denied", "NotAllowedError"));
+    let receiver: Receiver;
+    try {
+      receiver = hostReceiver();
+      await receiver.ready();
+    } finally {
+      proto.getDirectoryHandle = original;
+    }
+    expect(receiver.loadError).toMatch(/Could not read received recordings: denied/);
   });
 });

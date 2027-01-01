@@ -35,6 +35,8 @@ export type RecordingOptions = {
   context: AudioContext;
   // The channel's input bus; it stays connected while the mic is swapped or recovered.
   input: AudioNode;
+  // Track layout; the bus can drop to one silent channel while the mic recovers.
+  channels?: 1 | 2;
   base: Omit<TrackBase, "userAgent">;
   onProgress: (frames: number, sampleRate: number) => void;
   onSegment: (trackId: string, seq: number) => void;
@@ -84,7 +86,12 @@ export async function startRecording(options: RecordingOptions): Promise<ActiveR
     };
   });
 
-  const start: StartMessage = { type: "start", port: pipe.port2, base: { ...base, userAgent: navigator.userAgent } };
+  const start: StartMessage = {
+    type: "start",
+    port: pipe.port2,
+    base: { ...base, userAgent: navigator.userAgent },
+    channels: options.channels,
+  };
   worker.postMessage(start, [pipe.port2]);
   try {
     await started;
@@ -94,12 +101,14 @@ export async function startRecording(options: RecordingOptions): Promise<ActiveR
   }
   activeTracks.add(base.trackId);
 
-  // "max" lets the node take the source's real channel count (mono or stereo).
+  // "max" lets the node take the bus's channel count (mono or stereo).
   const node = new AudioWorkletNode(context, "micmesh-capture", {
     numberOfInputs: 1,
     numberOfOutputs: 1,
     outputChannelCount: [1],
     channelCountMode: "max",
+    channelInterpretation: "discrete",
+    processorOptions: { channels: options.channels },
   });
   const silent = context.createGain();
   silent.gain.value = 0;
@@ -139,6 +148,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 export async function readManifest(root: TrackRoot, trackId: string): Promise<TrackManifest | undefined> {
   const dir = await directory([root, trackId]);
   if (!dir) return undefined;
+  let lastError: unknown;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       const file = await readFile(dir, MANIFEST_FILE);
@@ -146,11 +156,14 @@ export async function readManifest(root: TrackRoot, trackId: string): Promise<Tr
       const manifest = JSON.parse(await file.text()) as TrackManifest;
       if (manifest.v === 1 && manifest.trackId === trackId) return manifest;
       return undefined;
-    } catch {
+    } catch (error) {
+      lastError = error;
       await sleep(100 * (attempt + 1));
     }
   }
-  return undefined;
+  // A manifest that stays unreadable as JSON is damaged; anything else is a storage failure.
+  if (lastError instanceof SyntaxError) return undefined;
+  throw lastError;
 }
 
 export async function listTracks(root: TrackRoot): Promise<TrackManifest[]> {

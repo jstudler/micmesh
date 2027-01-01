@@ -51,6 +51,7 @@ export function useRecorder(inputs: Inputs, identity: RecorderIdentity, onSegmen
             await startRecording({
               context,
               input: channel.input!,
+              channels: channel.width,
               base: {
                 trackId: `${takeId}.${deviceId.slice(0, 8)}.${channel.id}.${crypto.randomUUID().slice(0, 6)}`,
                 sessionCode,
@@ -62,6 +63,7 @@ export function useRecorder(inputs: Inputs, identity: RecorderIdentity, onSegmen
                 channelName: channel.name,
                 inputLabel: devices.find((device) => device.deviceId === channel.deviceId)?.label,
                 trackSampleRate: channel.sampleRate,
+                inputs: channel.width === 2 ? [channel.firstInput, channel.firstInput + 1] : [channel.firstInput],
               },
               onProgress: (frames, sampleRate) => {
                 if (index !== 0) return;
@@ -98,8 +100,12 @@ export function useRecorder(inputs: Inputs, identity: RecorderIdentity, onSegmen
 
   const remove = useCallback(
     async (trackIds: string[]) => {
-      for (const trackId of trackIds) await deleteTrack(TRACKS_DIR, trackId);
+      setError("");
+      let failed = 0;
+      for (const trackId of trackIds) await deleteTrack(TRACKS_DIR, trackId).catch(() => (failed += 1));
       await refresh();
+      if (failed) setError(`Could not delete ${failed} of ${trackIds.length} tracks. They are still listed; try again.`);
+      return failed === 0;
     },
     [refresh],
   );

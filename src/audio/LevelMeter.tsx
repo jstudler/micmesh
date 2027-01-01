@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { peakToMeter, type LevelBus } from "./levels";
 
 const STALE_MS = 600;
@@ -50,6 +50,7 @@ export function LevelMeter({
     <div
       ref={meterRef}
       className={`meter-stack ${compact ? "meter-compact" : ""} ${channels > 1 ? "meter-stereo" : ""}`}
+      data-channels={channels}
       role="meter"
       aria-label={label}
       aria-valuemin={0}
@@ -57,11 +58,18 @@ export function LevelMeter({
       aria-valuenow={0}
     >
       {Array.from({ length: channels }, (_, channel) => (
-        <div key={channel} className={`meter-track ${active ? "meter-active" : ""}`}>
-          <div className="meter-fill" ref={(element) => void (fills.current[channel] = element)} />
-          <span className="meter-mark mark-one" />
-          <span className="meter-mark mark-two" />
-        </div>
+        <Fragment key={channel}>
+          {channels === 2 && (
+            <span className="meter-side" aria-hidden="true">
+              {channel === 0 ? "L" : "R"}
+            </span>
+          )}
+          <div className={`meter-track ${active ? "meter-active" : ""}`}>
+            <div className="meter-fill" ref={(element) => void (fills.current[channel] = element)} />
+            <span className="meter-mark mark-one" />
+            <span className="meter-mark mark-two" />
+          </div>
+        </Fragment>
       ))}
     </div>
   );

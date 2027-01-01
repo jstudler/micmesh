@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { UploadStatus } from "../transfer/uploader";
 import { exportTakeZip, exportTrackWav } from "./exporter";
-import type { TrackManifest } from "./types";
+import { channelLayoutText, type TrackManifest } from "./types";
 import type { Recorder } from "./useRecorder";
 
 export function formatDuration(frames: number, sampleRate: number): string {
@@ -41,7 +41,7 @@ export function trackSummary(track: TrackManifest): string {
   return [
     formatDuration(track.frames, track.sampleRate),
     `${(track.sampleRate / 1000).toFixed(1)} kHz`,
-    track.channels === 2 ? "stereo" : "mono",
+    channelLayoutText(track),
     formatBytes(track.bytes),
     track.gaps > 0 ? `${track.gaps} dropout${track.gaps === 1 ? "" : "s"}` : "",
     track.state === "interrupted" ? "interrupted" : "",

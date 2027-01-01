@@ -6,12 +6,17 @@ import {
   guestCards,
   hostSession,
   joinGuest,
+  joinPath,
   openDevice,
+  openTab,
   record,
   reopen,
   turnOnFirstChannel,
   wavInfo,
+  closeDevices,
 } from "./helpers";
+
+test.afterEach(closeDevices);
 
 test("a guest joins by typing the code on the start page", async ({ browser }) => {
   const { host, code } = await hostSession(browser);
@@ -26,17 +31,59 @@ test("a guest joins by typing the code on the start page", async ({ browser }) =
   await guest.getByRole("button", { name: /Join session/ }).click();
   await expect(guest).toHaveURL(new RegExp(`/join/${code}$`));
   await expect(guest.getByText("Connected to host")).toBeVisible({ timeout: 30_000 });
+
+  // Without the QR link's key pin the guest can only compare safety codes.
+  const prompt = host.getByRole("group", { name: /wants to join/ });
+  await expect(prompt).toBeVisible();
+  await expect(guestCards(host)).toHaveCount(0);
+  const hostSafety = await prompt.locator(".safety-code").textContent();
+  expect(hostSafety).toMatch(/^\d{3} \d{3}$/);
+  await expect(guest.getByTestId("approval-wait").locator(".safety-code")).toHaveText(hostSafety!);
+  await prompt.getByRole("button", { name: "Accept" }).click();
+  await openTab(host, "Record");
   await expect(guestCards(host)).toHaveCount(1);
+  await expect(guest.getByTestId("host-trust")).toHaveText("Not verified");
+  await expect(guest.getByTestId("host-unverified")).toContainText(hostSafety!);
+
+  // Accepted devices are let in again without asking.
+  await guest.reload();
+  await expect(guest.getByText("Connected to host")).toBeVisible({ timeout: 30_000 });
+  await expect(guest.getByTestId("approval-wait")).toBeHidden();
+  await expect(prompt).toHaveCount(0);
+});
+
+test("a declined device is not let in", async ({ browser }) => {
+  const { host } = await hostSession(browser);
+  const guest = await openDevice(browser, await joinPath(host));
+  await expect(guest.getByTestId("approval-wait")).toBeVisible({ timeout: 30_000 });
+  await expect(guest.getByTestId("host-trust")).toHaveText("Verified");
+  await host
+    .getByRole("group", { name: /wants to join/ })
+    .getByRole("button", { name: "Decline" })
+    .click();
+  await expect(guest.getByText("The host declined this device.")).toBeVisible();
+  await openTab(host, "Record");
+  await expect(guestCards(host)).toHaveCount(0);
+  await expect(host.getByRole("button", { name: "Start recording" })).toBeVisible();
+});
+
+test("a guest refuses a host whose key does not match the QR link", async ({ browser }) => {
+  const { host, code } = await hostSession(browser);
+  const guest = await openDevice(browser, `/join/${code}#h=${"A".repeat(43)}`);
+  await expect(guest.getByRole("alert")).toContainText("could not be verified");
+  await expect(host.getByRole("group", { name: /wants to join/ })).toHaveCount(0);
+  await expect(guest.getByTestId("host-trust")).toHaveText("Failed");
 });
 
 test("an unknown session code is reported", async ({ browser }) => {
   const guest = await openDevice(browser, "/join/ZZZZZZ");
   await expect(guest.getByRole("alert")).toContainText("does not exist");
+  await expect(guest.getByTestId("build-version")).toHaveText(/^([0-9a-f]{7,}|unknown)\+? · \d{4}-\d\d-\d\d \d\d:\d\d UTC$/);
 });
 
 test("the host renames a guest and controls its channels", async ({ browser }) => {
-  const { host, code } = await hostSession(browser);
-  const guest = await joinGuest(browser, code);
+  const { host } = await hostSession(browser);
+  const guest = await joinGuest(browser, host);
   const card = guestCards(host);
   await expect(card.getByRole("button", { name: "Turn on" })).toBeVisible();
 
@@ -68,12 +115,12 @@ test("the host renames a guest and controls its channels", async ({ browser }) =
 });
 
 test("takes are numbered, exported as a ZIP and deleted", async ({ browser }) => {
-  const { host, code } = await hostSession(browser);
+  const { host } = await hostSession(browser);
   // Force the download path; the save picker can't be driven headless.
   await host.addInitScript(() => delete (window as { showSaveFilePicker?: unknown }).showSaveFilePicker);
   await host.reload();
   await turnOnFirstChannel(host, "device-host");
-  const guest = await joinGuest(browser, code);
+  const guest = await joinGuest(browser, host);
   await turnOnFirstChannel(guest, "device-local");
 
   await record(host, 3, [guest]);
@@ -108,15 +155,18 @@ test("takes are numbered, exported as a ZIP and deleted", async ({ browser }) =>
   await take2.getByRole("button", { name: "Delete" }).click();
   await expect(panel.locator('[data-testid^="take-"]')).toHaveCount(1);
 
+  // Quota is a limit, with the remaining space estimated.
+  await expect(host.getByTestId("storage-panel")).toContainText(/About .+ used · about .+ left of a .+ limit/);
   await host.getByTestId("storage-panel").getByRole("button", { name: "Clear all recordings" }).click();
   await expect(panel.getByText("No takes yet")).toBeVisible();
+  await expect(host.getByTestId("storage-error")).toHaveCount(0);
   await host.reload();
   await expect(host.getByTestId("collection-panel").getByText("No takes yet")).toBeVisible();
 });
 
 test("the host keeps its session and collected takes across a reload", async ({ browser }) => {
   const { host, code } = await hostSession(browser);
-  const guest = await joinGuest(browser, code);
+  const guest = await joinGuest(browser, host);
   await turnOnFirstChannel(guest, "device-local");
   await record(host, 3, [guest]);
   await expect(collected(host, "done")).toHaveCount(1, { timeout: 30_000 });
@@ -134,7 +184,7 @@ test("the host keeps its session and collected takes across a reload", async ({ 
 test("a guest keeps recording while the host is away and uploads when it returns", async ({ browser }) => {
   const { host, code } = await hostSession(browser);
   const hostContext = host.context();
-  const guest = await joinGuest(browser, code);
+  const guest = await joinGuest(browser, host);
   await turnOnFirstChannel(guest, "device-local");
 
   await host.getByRole("button", { name: "Start recording" }).click();
@@ -148,6 +198,7 @@ test("a guest keeps recording while the host is away and uploads when it returns
 
   const back = await reopen(hostContext, "/host");
   await expect(back.locator("#session-title")).toHaveText(`${code.slice(0, 3)}-${code.slice(3)}`);
+  await openTab(back, "Record");
   await expect(collected(back, "done")).toHaveCount(1, { timeout: 60_000 });
   await expect(guest.getByTestId("takes-panel").getByText("On host ✓")).toBeVisible({ timeout: 30_000 });
 });
