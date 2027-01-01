@@ -129,9 +129,9 @@ test("takes are numbered, exported as a ZIP and deleted", async ({ browser }) =>
   await expect(collected(host, "done")).toHaveCount(4, { timeout: 30_000 });
 
   const panel = host.getByTestId("collection-panel");
-  const take2 = panel.locator('[data-testid^="take-"]', { hasText: "Take 2" });
-  await expect(panel.locator('[data-testid^="take-"]').first()).toContainText("Take 2");
-  await expect(panel.locator('[data-testid^="take-"]', { hasText: "Take 1" })).toHaveCount(1);
+  const take2 = panel.locator('[data-testid^="take-"][data-take-name="Take 2"]');
+  await expect(panel.locator('[data-testid^="take-"]').first()).toHaveAttribute("data-take-name", "Take 2");
+  await expect(panel.locator('[data-testid^="take-"][data-take-name="Take 1"]')).toHaveCount(1);
 
   const [download] = await Promise.all([host.waitForEvent("download"), take2.getByRole("button", { name: "ZIP ↓" }).click()]);
   expect(download.suggestedFilename()).toBe("Take 2.zip");

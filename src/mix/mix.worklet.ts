@@ -127,7 +127,16 @@ class MixProcessor extends AudioWorkletProcessor {
     if (this.sinceMeter >= this.meterFrames) {
       this.sinceMeter = 0;
       const { tracks, master } = this.engine.meters();
-      this.post({ type: "meters", frame: this.frame, playing: this.playing, tracks, master, reductions: this.engine.reductions() });
+      const dynamics = this.engine.dynamics();
+      this.post({
+        type: "meters",
+        frame: this.frame,
+        playing: this.playing,
+        tracks,
+        master,
+        dynamics: dynamics.tracks,
+        masterDynamics: dynamics.master,
+      });
     }
     return true;
   }

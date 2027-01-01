@@ -3,9 +3,10 @@
 // Audition.Fader, Audition.Mute and Audition.StereoPanner components, audioClip
 // with startPoint/endPoint in session samples, files/file with relativePath).
 // Untested in Audition. Fader volume is assumed to be linear gain (1 = 0 dB)
-// and pan to run from -100 to 100, as in the saved sessions.
+// and pan to run from -100 to 100, as in the saved sessions. A mix sets the
+// faders, pan, mute and solo; effects are not written.
 
-import { clamp, dbToGain, DEFAULT_TEMPO, num, type DawProject } from "./types";
+import { clamp, DEFAULT_TEMPO, faderGain, num, type DawProject } from "./types";
 import { cleanName, xmlEscape } from "./xml";
 
 const MASTER_ID = 10000;
@@ -31,7 +32,12 @@ export function auditionSession(project: DawProject): string {
       "Mute",
       `<parameter index="0" parameterValue="0"/><parameter index="1" name="mute" parameterValue="${mute ? 1 : 0}"/>`,
     ) +
-    component("Audition.StereoPanner", `${prefix}Pan`, "StereoPanner", `<parameter index="0" name="Pan" parameterValue="${num(pan * 100)}"/>`);
+    component(
+      "Audition.StereoPanner",
+      `${prefix}Pan`,
+      "StereoPanner",
+      `<parameter index="0" name="Pan" parameterValue="${num(pan * 100)}"/>`,
+    );
 
   const rate = Math.round(project.sampleRate);
   const tracks = project.stems.map((stem, i) => {
@@ -41,9 +47,9 @@ export function auditionSession(project: DawProject): string {
     return (
       `<audioTrack automationLaneOpenState="false" id="${MASTER_ID + 1 + i}" index="${i + 1}" select="false" visible="true">` +
       `<trackParameters trackHeight="134" trackHue="-1" trackMinimized="false"><name>${xmlEscape(cleanName(stem.name))}</name></trackParameters>` +
-      `<trackAudioParameters audioChannelType="${channelType}" automationMode="1" monitoring="false" recordArmed="false" solo="false" soloSafe="false">` +
+      `<trackAudioParameters audioChannelType="${channelType}" automationMode="1" monitoring="false" recordArmed="false" solo="${stem.solo === true}" soloSafe="false">` +
       `<trackOutput outputID="${MASTER_ID}" type="trackID"/><trackInput inputID="-1"/>` +
-      mixer("track", clamp(dbToGain(stem.gainDb), 0, 3.981), clamp(stem.pan, -1, 1), stem.mute) +
+      mixer("track", clamp(faderGain(stem.gainDb), 0, 3.981), clamp(stem.pan, -1, 1), stem.mute) +
       `</trackAudioParameters>` +
       `<audioClip clipAutoCrossfade="true" crossFadeHeadClipID="-1" crossFadeTailClipID="-1" endPoint="${frames}" fileID="${i}" hue="-1" id="${i}" lockedInTime="false" looped="false" name="${xmlEscape(cleanName(stem.name))}" offline="false" select="false" sourceInPoint="0" sourceOutPoint="${frames}" startPoint="0" zOrder="${i}">` +
       mixer("clip", 1, 0, false) +
@@ -62,7 +68,7 @@ export function auditionSession(project: DawProject): string {
     `<trackParameters trackHeight="134" trackHue="-1" trackMinimized="false"><name>Mix</name></trackParameters>` +
     `<trackAudioParameters audioChannelType="stereo" automationMode="1" monitoring="false" recordArmed="false" solo="false" soloSafe="true">` +
     `<trackOutput outputID="1" type="hardwareOutput"/><trackInput inputID="-1"/>` +
-    mixer("track", 1, 0, false) +
+    mixer("track", clamp(faderGain(project.master?.gainDb ?? 0), 0, 3.981), 0, false) +
     `</trackAudioParameters></masterTrack>`;
 
   return [

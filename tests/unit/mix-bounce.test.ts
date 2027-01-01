@@ -3,7 +3,7 @@ import type { Mapping } from "../../src/align/model";
 import type { PlanarSource } from "../../src/align/source";
 import { bounceMix, wavSink } from "../../src/mix/bounce";
 import { MixEngine } from "../../src/mix/engine";
-import { defaultMix, defaultTrackMix, type MixSettings } from "../../src/mix/params";
+import { defaultMix, defaultTrackMix, sanitizeMix, type MixSettings } from "../../src/mix/params";
 import { PlacedStream } from "../../src/mix/stream";
 
 // Computed on the fly, so a 10 minute source costs no memory.
@@ -145,6 +145,44 @@ describe("bounceMix", () => {
     // the default 16k chunk stays around 1 MB of samples (≈4 MB).
     expect(long.stats.maxBufferedSamples).toBeLessThanOrEqual(8 * 2 * (2 * chunk + 64) + 2 * chunk);
   }, 120_000);
+
+  it("renders the master chain (EQ, compressor, width, polarity) like the preview", async () => {
+    const rate = 8000;
+    const frames = 2 * rate;
+    const specs = (): Spec[] => [
+      { id: "a", source: new SynthSource(rate, frames, 1, 220), mapping: { a: 0, b: 1 }, gain: 1 },
+      { id: "b", source: new SynthSource(rate, frames, 2, 330), mapping: { a: 0, b: 1 }, gain: 1 },
+    ];
+    const bounce = async (master: Partial<MixSettings["master"]>) => {
+      const settings = settingsFor(["a", "b"]);
+      settings.master = { ...settings.master, ...master };
+      // The worker receives the settings through postMessage and sanitizes them.
+      const sanitized = sanitizeMix(JSON.parse(JSON.stringify(settings)));
+      expect(sanitized.master).toEqual(settings.master);
+      const outL = new Float32Array(frames);
+      const outR = new Float32Array(frames);
+      await bounceMix({ tracks: streamsOf(specs(), 0, rate), settings: sanitized, frames, rate, chunk: 1000 }, (l, r, offset) => {
+        outL.set(l, offset);
+        outR.set(r, offset);
+      });
+      return [outL, outR];
+    };
+    const chain = defaultMix().master;
+    const [l, r] = await bounce({});
+    const [ml, mr] = await bounce({ width: 0 });
+    expect(ml).toEqual(mr);
+    const [il, ir] = await bounce({ invert: true });
+    for (let i = 0; i < frames; i++) {
+      expect(il[i]).toBeCloseTo(-l[i], 6);
+      expect(ir[i]).toBeCloseTo(-r[i], 6);
+    }
+    const loudest = (x: Float32Array) => x.reduce((p, v) => Math.max(p, Math.abs(v)), 0);
+    const [cl] = await bounce({
+      compressor: { ...chain.compressor, on: true, thresholdDb: -40, ratio: 20 },
+      eq: chain.eq.map((band, i) => (i === 3 ? { ...band, on: true, freq: 1000, gainDb: -12 } : band)),
+    });
+    expect(loudest(cl)).toBeLessThan(loudest(l) / 2);
+  });
 
   it("stops when aborted", async () => {
     const controller = new AbortController();

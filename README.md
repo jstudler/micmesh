@@ -44,13 +44,16 @@ Browser-based, multi-device recording.
   fine moves), zoom with Ctrl/⌘+wheel. Devices can be grouped into **rooms**:
   tracks are aligned within their room; rooms are placed by the clock data.
   **Aligned stems ↓** exports all included tracks resampled to one project
-  rate (44.1–96 kHz), same length and start, as a ZIP with `project.json` and
+  rate (44.1–96 kHz), same length and start, as a ZIP (a `<Take> Project` folder with the audio in `Samples/Recorded`) with `project.json` and
   project files for **Ableton Live 12** (`.als`), **REAPER** (`.rpp`),
   **Audition** (`.sesx`) and **Audacity** (`.lof`); open the ZIP's
   `README.txt` for how to load each.
-- **Mix** on a take: per-track volume, pan, an 8-band EQ you edit on the curve
-  (drag points, wheel or pinch for Q, live spectrum, bypass), compressor, master bus,
-  live preview, and a bounce to a stereo WAV.
+- **Mix** on a take: hybrid channel strips (volume, pan, drive, compressor threshold,
+  lo-cut, width, polarity), an 8-band Equalizer you edit on the curve (drag points,
+  wheel or pinch for Q, live spectrum, bypass), compressor with transfer curve and
+  gain-reduction meter, saturator, the same chain on the master bus, live preview,
+  a bounce to a stereo WAV, and **Export project** (the DAW project with the mix in
+  Live's stock devices).
 - **Help** in the app (`?` or the Help button): the full user guide, the
   keyboard shortcuts and a link to this repository; a guided **tour** (`T`)
   highlights the controls on the host and guest pages. The guide's source is

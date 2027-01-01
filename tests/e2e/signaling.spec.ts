@@ -103,19 +103,31 @@ test("other sites cannot create sessions or open sockets from a visitor's browse
   // Same-site requests still pass the check (and fail later for their own reasons).
   expect((await request.get(`${ORIGIN}/api/sessions/ABCDEF/ws`, { headers: { origin: ORIGIN } })).status()).toBe(426);
 
-  // A page on another origin (127.0.0.1 vs localhost) can't reach the socket.
+  // A page on another site can't reach the socket. The page is served by interception, so the
+  // test doesn't depend on which addresses the dev server listens on (CI binds ::1 only).
   const code = await createSession(await newKey());
-  await page.goto(ORIGIN.replace("localhost", "127.0.0.1"));
-  const outcome = await page.evaluate(
-    (url) =>
-      new Promise<string>((resolve) => {
-        const ws = new WebSocket(url);
-        ws.onopen = () => resolve("open");
-        ws.onerror = () => resolve("refused");
-      }),
-    `${ORIGIN.replace("http", "ws")}/api/sessions/${code}/ws?role=guest`,
+  await page.route("http://evil.example/", (route) =>
+    route.fulfill({ contentType: "text/html", body: "<!doctype html><title>evil</title>" }),
   );
-  expect(outcome).toBe("refused");
+  const socket = `${ORIGIN.replace("http", "ws")}/api/sessions/${code}/ws?role=guest`;
+  const attempt = () =>
+    page.evaluate(
+      (url) =>
+        new Promise<string>((resolve) => {
+          const ws = new WebSocket(url);
+          ws.onopen = () => {
+            resolve("open");
+            ws.close();
+          };
+          ws.onerror = () => resolve("refused");
+        }),
+      socket,
+    );
+  await page.goto("http://evil.example/");
+  expect(await attempt()).toBe("refused");
+  // Control: the app's own pages reach the same socket.
+  await page.goto(ORIGIN);
+  expect(await attempt()).toBe("open");
 });
 
 test("the origin check compares port and scheme, and allows https pages behind a TLS proxy", async ({ request }) => {

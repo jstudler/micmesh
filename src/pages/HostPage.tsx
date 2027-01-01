@@ -45,6 +45,8 @@ import { AlignPanel } from "../rec/AlignPanel";
 import { CollectionPanel, collectionTakes, takeRows } from "../rec/CollectionPanel";
 import { MixPanel } from "../mix/MixPanel";
 import { StoragePanel } from "../rec/StoragePanel";
+import { TakeNameField } from "../rec/TakeNameField";
+import { cleanTakeName, nextTakeName } from "../rec/takeName";
 import { formatDuration } from "../rec/TakesPanel";
 import { deleteTrack } from "../rec/recorder";
 import { INBOX_DIR } from "../rec/types";
@@ -146,6 +148,8 @@ function HostConsole({ identity }: { identity: Identity }) {
     setTabState(next);
   };
   const [workTakeId, setWorkTakeId] = useState<string | undefined>(undefined);
+  // Name for the next take, when the host changed the suggested one.
+  const [nextName, setNextName] = useState<string | undefined>(undefined);
   const [labelDraft, setLabelDraft] = useState(session?.label ?? "");
   const [previousSessions, setPreviousSessions] = useState(hostedSessions);
   const decideRef = useRef<((peerId: string, approval: Approval) => void) | undefined>(undefined);
@@ -505,15 +509,28 @@ function HostConsole({ identity }: { identity: Identity }) {
     return () => window.clearInterval(timer);
   }, [take]);
 
+  const defaultTakeName = nextTakeName(takes.map((item) => item.name));
+
+  // Stored in the session's take list; tracks on disk keep their original name.
+  const renameTake = (takeId: string, raw: string) => {
+    const known = takes.find((item) => item.takeId === takeId) ?? collection.find((item) => item.takeId === takeId);
+    if (!known) return;
+    const name = cleanTakeName(raw, known.name);
+    setTake((current) => (current?.takeId === takeId ? { ...current, name } : current));
+    updateTakes((current) =>
+      current.some((item) => item.takeId === takeId)
+        ? current.map((item) => (item.takeId === takeId ? { ...item, name } : item))
+        : [...current, { takeId, name, startedAt: known.startedAt, devices: {} }],
+    );
+  };
+
   const hostLive = inputs.channels.some((channel) => channel.status === "ready" && channel.input);
 
   const startTake = async () => {
     setTransportError("");
     const takeId = `take-${Date.now().toString(36)}`;
-    const names = new Set(takes.map((item) => item.name));
-    let number = takes.length + 1;
-    while (names.has(`Take ${number}`)) number += 1;
-    const name = `Take ${number}`;
+    const name = cleanTakeName(nextName, defaultTakeName);
+    setNextName(undefined);
     const devices: SessionTake["devices"] = {};
     for (const [peerId, entry] of linksRef.current) {
       if (!entry.accepted) continue;
@@ -646,16 +663,18 @@ function HostConsole({ identity }: { identity: Identity }) {
   const workTake = choosable.find((item) => item.takeId === workTakeId) ?? (choosable.length === 1 ? choosable[0] : undefined);
   const workTracks = takeTracks(workTake?.takeId);
 
+  // AirDrop / system share sheet where the browser has one; otherwise the link is copied.
   const share = async () => {
-    try {
-      await navigator.share({
-        title: "Join my micmesh session",
-        text: `Session ${formatCode(session!.code)}`,
-        url: joinUrl,
-      });
-    } catch {
-      // Dismissed by the user.
+    const data = { title: "Join my micmesh session", text: `Session ${formatCode(session!.code)}`, url: joinUrl };
+    if (typeof navigator.share === "function" && (!navigator.canShare || navigator.canShare(data))) {
+      try {
+        await navigator.share(data);
+        return;
+      } catch (cause) {
+        if (cause instanceof DOMException && cause.name === "AbortError") return;
+      }
     }
+    await copyLink();
   };
 
   const takePicker = (purpose: string) =>
@@ -750,8 +769,16 @@ function HostConsole({ identity }: { identity: Identity }) {
       <section className="workspace host-workspace" aria-labelledby="session-title">
         <div className="workspace-heading host-heading">
           <div>
-            <p className="eyebrow">SESSION{session?.label ? ` · ${session.label}` : ""}</p>
-            <h2 id="session-title">{session ? formatCode(session.code) : "Creating session…"}</h2>
+            <p className="eyebrow">SESSION</p>
+            <h2 className="session-heading">
+              <span id="session-title">{session ? formatCode(session.code) : "Creating session…"}</span>
+              {session?.label && (
+                <span className="session-name" data-testid="session-name">
+                  {" "}
+                  · {session.label}
+                </span>
+              )}
+            </h2>
           </div>
           <span className={`connection-state ${stateClass(signaling)}`}>
             <span className="state-indicator" />
@@ -825,16 +852,15 @@ function HostConsole({ identity }: { identity: Identity }) {
                   >
                     {copied ? "Copied" : "Copy"}
                   </button>
-                  {"share" in navigator && (
-                    <button
-                      className="button button-secondary button-inline"
-                      type="button"
-                      onClick={() => void share()}
-                      disabled={!joinUrl}
-                    >
-                      Share
-                    </button>
-                  )}
+                  <button
+                    className="button button-secondary button-inline"
+                    type="button"
+                    onClick={() => void share()}
+                    disabled={!joinUrl}
+                    title="Share the join link (AirDrop, Messages, …); copies it where the browser has no share sheet"
+                  >
+                    Share
+                  </button>
                 </div>
                 <p className="mic-message">
                   The link also proves to guests that they reached this host. A typed code works, but shows a safety code to compare.
@@ -1000,7 +1026,15 @@ function HostConsole({ identity }: { identity: Identity }) {
                 <span className="record-glyph" />
               </button>
               <div className="transport-text">
-                <p className="card-kicker">{take ? `RECORDING · ${take.name.toUpperCase()}` : "TRANSPORT"}</p>
+                <p className="card-kicker">{take ? "RECORDING" : "TRANSPORT"}</p>
+                <TakeNameField
+                  key={take ? take.takeId : "next"}
+                  className="transport-take-name"
+                  label={take ? "Take name" : "Next take name"}
+                  testId="next-take-name"
+                  value={take ? take.name : cleanTakeName(nextName, defaultTakeName)}
+                  onCommit={(name) => (take ? renameTake(take.takeId, name) : setNextName(name === defaultTakeName ? undefined : name))}
+                />
                 <h3>{take ? formatDuration(now - take.startedAt, 1000) : "Record on every connected device"}</h3>
                 <p className="mic-message message-error">{transportError}</p>
               </div>
@@ -1055,7 +1089,7 @@ function HostConsole({ identity }: { identity: Identity }) {
             <div className="workspace-heading section-gap" data-tour="takes">
               <div>
                 <p className="eyebrow">RECORDINGS</p>
-                <h2>Collected takes</h2>
+                <h2>Collected takes in this session</h2>
               </div>
             </div>
             {receiver.loadError && (
@@ -1069,6 +1103,7 @@ function HostConsole({ identity }: { identity: Identity }) {
               inbox={inboxTracks}
               deviceNames={deviceNames}
               onDelete={deleteTake}
+              onRename={renameTake}
               onAlign={(takeId) => {
                 setWorkTakeId(takeId);
                 setTab("Align");
@@ -1099,6 +1134,7 @@ function HostConsole({ identity }: { identity: Identity }) {
                 key={`${workTake.takeId}:${workTracks.map((track) => track.manifest.trackId).join(",")}`}
                 takeId={workTake.takeId}
                 takeName={workTake.name}
+                onRename={(name) => renameTake(workTake.takeId, name)}
                 tracks={workTracks}
                 clocks={workTake.session}
                 extra={workTake.session ? { session: workTake.session } : {}}
@@ -1118,7 +1154,9 @@ function HostConsole({ identity }: { identity: Identity }) {
                 key={`${workTake.takeId}:${workTracks.map((track) => track.manifest.trackId).join(",")}`}
                 takeId={workTake.takeId}
                 takeName={workTake.name}
+                onRename={(name) => renameTake(workTake.takeId, name)}
                 tracks={workTracks}
+                extra={workTake.session ? { session: workTake.session } : {}}
               />
             )}
           </div>

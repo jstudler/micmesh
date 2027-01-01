@@ -3,7 +3,8 @@ import { alignRequest } from "../align/client";
 import { alignmentToDaw, STEMS_DIR, stemFileNames } from "../align/daw";
 import { dbToGain, driftPpm, effectiveMapping, offsetMs, roomOf, trackName, type TakeAlignment } from "../align/model";
 import { EXPORTS_DIR } from "../align/protocol";
-import { dawFiles } from "../export/daw";
+import { dawFiles, projectFolder } from "../export/daw";
+import type { MixSettings } from "../mix/params";
 import { directory, readFile, removePath } from "../store/opfs";
 import { downloadBlob, safeFileName, trackFileName, trackWav } from "./recorder";
 import { liveChannelsOf, type TrackManifest, type TrackRoot } from "./types";
@@ -79,7 +80,9 @@ export async function exportTrackWav(track: ExportTrack) {
 
 // Every included track rendered onto one timeline at the project rate: the
 // stems start together and line up in any DAW. Virtual gain and polarity are
-// applied to the stems; project files for common DAWs reference them.
+// applied to the stems; project files for common DAWs reference them. With a
+// mix, the stems stay the same and the project files rebuild the mix.
+// Everything sits in one "<take> Project" folder, laid out as a Live project.
 export async function exportAlignedZip(
   takeName: string,
   tracks: ExportTrack[],
@@ -89,9 +92,14 @@ export async function exportAlignedZip(
   onProgress?: (fraction: number, label: string) => void,
   // Lane index of each track (picks its colour).
   lanes: number[] = tracks.map((_, index) => index),
+  mix?: MixSettings,
 ) {
   const label = (manifest: TrackManifest) => `${manifest.deviceName} · ${manifest.channelName}`;
-  const names = stemFileNames(tracks.map(({ manifest }) => trackName(alignment, manifest.trackId, label(manifest))));
+  const displayName = (manifest: TrackManifest) =>
+    (mix && Object.hasOwn(mix.tracks, manifest.trackId) ? mix.tracks[manifest.trackId].name.trim() : "") ||
+    trackName(alignment, manifest.trackId, label(manifest));
+  const names = stemFileNames(tracks.map(({ manifest }) => displayName(manifest)));
+  const root = `${projectFolder(takeName.trim() || "micmesh take")}/`;
   const placed = tracks.map((track, index) => {
     const entry = alignment.tracks[track.manifest.trackId];
     const mapping = track.manifest.trackId === alignment.referenceTrackId ? { a: 0, b: 1 } : effectiveMapping(entry);
@@ -118,7 +126,7 @@ export async function exportAlignedZip(
           const entry = alignment.tracks[manifest.trackId];
           return {
             trackId: manifest.trackId,
-            name: trackName(alignment, manifest.trackId, label(manifest)),
+            name: displayName(manifest),
             offsetMs: offsetMs(mapping),
             driftPpm: driftPpm(mapping),
             polarity: entry?.polarity ?? 1,
@@ -131,6 +139,7 @@ export async function exportAlignedZip(
           };
         }),
       },
+      ...(mix && { mix }),
     });
     const daw = dawFiles(
       alignmentToDaw(
@@ -145,19 +154,20 @@ export async function exportAlignedZip(
         })),
         alignment,
         window.frames,
+        { mix },
       ),
     );
     const folder = await directory(dir);
     async function* files() {
-      yield { name: "project.json", input: JSON.stringify(project, null, 2), lastModified: new Date() };
-      for (const file of daw) yield { name: file.path, input: file.data, lastModified: new Date() };
+      yield { name: `${root}project.json`, input: JSON.stringify(project, null, 2), lastModified: new Date() };
+      for (const file of daw) yield { name: root + file.path, input: file.data, lastModified: new Date() };
       for (const [index, name] of names.entries()) {
         const file = folder ? await readFile(folder, name) : undefined;
         if (!file) throw new Error(`Rendered stem ${name} is missing.`);
-        yield { name: paths[index], input: file, lastModified: new Date() };
+        yield { name: root + paths[index], input: file, lastModified: new Date() };
       }
     }
-    await saveResponse(downloadZip(files()), safeFileName(`${takeName} (aligned).zip`), "application/zip", ".zip");
+    await saveResponse(downloadZip(files()), safeFileName(`${takeName} (${mix ? "project" : "aligned"}).zip`), "application/zip", ".zip");
   } finally {
     await removePath(dir);
   }

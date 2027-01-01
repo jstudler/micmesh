@@ -351,8 +351,16 @@ function JoinSession({ code, valid, identity }: { code: string; valid: boolean; 
       <section className="workspace" aria-labelledby="join-title">
         <div className="workspace-heading">
           <div>
-            <p className="eyebrow">JOINING SESSION{label ? ` · ${label}` : ""}</p>
-            <h2 id="join-title">{valid ? formatCode(code) : code || "No code"}</h2>
+            <p className="eyebrow">JOINING SESSION</p>
+            <h2 className="session-heading">
+              <span id="join-title">{valid ? formatCode(code) : code || "No code"}</span>
+              {label && (
+                <span className="session-name" data-testid="session-name">
+                  {" "}
+                  · {label}
+                </span>
+              )}
+            </h2>
           </div>
           <span className={`connection-state ${stateClass(link === "connected" ? "connected" : signaling === "open" ? "waiting" : signaling)}`}>
             <span className="state-indicator" />
@@ -492,8 +500,11 @@ function JoinSession({ code, valid, identity }: { code: string; valid: boolean; 
 
         <div className="workspace-heading section-gap">
           <div>
-            <p className="eyebrow">RECORDINGS</p>
-            <h2>Started by the host</h2>
+            <p className="eyebrow" data-testid="takes-session">
+              RECORDINGS · SESSION {valid ? formatCode(code) : code}
+              {label ? ` · ${label}` : ""}
+            </p>
+            <h2>Takes started by the host</h2>
           </div>
           {recorder.active && (
             <button className="button button-secondary button-inline" type="button" onClick={() => void recorder.stop().then(() => linkRef.current?.send(recStateMessage(recorderRef.current, "stopped")))}>

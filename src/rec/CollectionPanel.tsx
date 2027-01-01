@@ -1,9 +1,11 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { SessionTake } from "../net/storage";
 import { isTrackComplete, receivedSegments, type InboxTrack } from "../transfer/receiver";
 import { exportTakeZip, exportTrackWav, type ExportTrack } from "./exporter";
+import { TakeNameField } from "./TakeNameField";
 import { formatDuration, trackSummary } from "./TakesPanel";
-import type { TrackManifest } from "./types";
+import { TransferMeter, formatEta, formatRate, type TransferSample, type TransferStats } from "./transferStats";
+import { segmentName, type TrackManifest } from "./types";
 
 export type Row = {
   key: string;
@@ -26,6 +28,7 @@ export function CollectionPanel({
   deviceNames,
   onDelete,
   onAlign,
+  onRename,
   recordingTakeId,
 }: {
   takes: CollectionTake[];
@@ -34,9 +37,11 @@ export function CollectionPanel({
   deviceNames: Record<string, string>;
   onDelete: (takeId: string, trackIds: { own: string[]; inbox: string[] }) => void;
   onAlign: (takeId: string) => void;
+  onRename: (takeId: string, name: string) => void;
   recordingTakeId?: string;
 }) {
   const [busy, setBusy] = useState("");
+  const transfer = useTransferStats(inbox);
 
   return (
     <div className="device-card takes-card" data-testid="collection-panel">
@@ -45,6 +50,13 @@ export function CollectionPanel({
           <p className="card-kicker">COLLECTED ON THIS DEVICE</p>
           <h3>{takes.length ? `${takes.length} take${takes.length === 1 ? "" : "s"}` : "No takes yet"}</h3>
         </div>
+        {transfer && (
+          <p className="transfer-stats" role="status" data-testid="transfer-stats">
+            Receiving · <span data-testid="transfer-rate">{formatRate(transfer.rate)}</span> ·{" "}
+            <span data-testid="transfer-percent">{Math.floor(transfer.fraction * 100)} %</span>
+            {transfer.eta !== undefined && <span data-testid="transfer-eta"> · {formatEta(transfer.eta)}</span>}
+          </p>
+        )}
       </div>
       {takes.length > 0 && (
         <ul className="take-list">
@@ -55,17 +67,13 @@ export function CollectionPanel({
             const live = take.takeId === recordingTakeId;
             const done = rows.filter((row) => row.kind === "done").length;
             return (
-              <li key={take.takeId} className="take-group" data-testid={`take-${take.takeId}`}>
+              <li key={take.takeId} className="take-group" data-testid={`take-${take.takeId}`} data-take-name={take.name}>
                 <div className="take-group-head">
                   <div className="take-main">
-                    <strong>{take.name}</strong>
+                    <TakeNameField value={take.name} testId={`rename-${take.takeId}`} onCommit={(name) => onRename(take.takeId, name)} />
                     <span>
-                      {live
-                        ? "Recording…"
-                        : `${done} of ${rows.length} track${rows.length === 1 ? "" : "s"} collected`}
-                      {take.session?.stoppedAt
-                        ? ` · ${formatDuration(take.session.stoppedAt - take.session.startedAt, 1000)}`
-                        : ""}
+                      {live ? "Recording…" : `${done} of ${rows.length} track${rows.length === 1 ? "" : "s"} collected`}
+                      {take.session?.stoppedAt ? ` · ${formatDuration(take.session.stoppedAt - take.session.startedAt, 1000)}` : ""}
                     </span>
                   </div>
                   <div className="take-actions">
@@ -106,9 +114,7 @@ export function CollectionPanel({
                         if (!confirm(`Delete “${take.name}” and all its collected tracks from this device?`)) return;
                         onDelete(take.takeId, {
                           own: own.filter((track) => track.takeId === take.takeId).map((track) => track.trackId),
-                          inbox: inbox
-                            .filter((track) => track.manifest?.takeId === take.takeId)
-                            .map((track) => track.manifest!.trackId),
+                          inbox: inbox.filter((track) => track.manifest?.takeId === take.takeId).map((track) => track.manifest!.trackId),
                         });
                       }}
                     >
@@ -151,12 +157,7 @@ export function CollectionPanel({
   );
 }
 
-export function takeRows(
-  take: CollectionTake,
-  own: TrackManifest[],
-  inbox: InboxTrack[],
-  deviceNames: Record<string, string>,
-): Row[] {
+export function takeRows(take: CollectionTake, own: TrackManifest[], inbox: InboxTrack[], deviceNames: Record<string, string>): Row[] {
   const rows: Row[] = [];
   const devicesWithTracks = new Set<string>();
   for (const manifest of own.filter((track) => track.takeId === take.takeId)) {
@@ -166,7 +167,7 @@ export function takeRows(
       device: manifest.deviceName,
       channel: manifest.channelName,
       manifest,
-      export: { root: "tracks", manifest },
+      export: { root: "tracks", manifest: named(manifest, take.name) },
       state: manifest.state === "recording" ? "Recording" : "On host ✓",
       kind: manifest.state === "recording" ? "pending" : "done",
     });
@@ -182,7 +183,7 @@ export function takeRows(
       device: deviceNames[manifest.deviceId] ?? manifest.deviceName,
       channel: manifest.channelName,
       manifest,
-      export: { root: "inbox", manifest },
+      export: { root: "inbox", manifest: named(manifest, take.name) },
       state: complete
         ? "Collected ✓"
         : manifest.state === "recording"
@@ -203,6 +204,46 @@ export function takeRows(
     });
   }
   return rows;
+}
+
+// Exports name files after the take as renamed on the host.
+function named(manifest: TrackManifest, takeName: string): TrackManifest {
+  return takeName && takeName !== manifest.takeName ? { ...manifest, takeName } : manifest;
+}
+
+const TICK_MS = 1_000;
+
+function transferSamples(inbox: InboxTrack[]): TransferSample[] {
+  return inbox.flatMap((track) => {
+    const manifest = track.manifest;
+    if (!manifest) return [];
+    let received = 0;
+    let total = 0;
+    for (const segment of manifest.segments) {
+      total += segment.bytes;
+      const size = track.files.get(segmentName(segment.seq));
+      if (size !== undefined) received += Math.min(size, segment.bytes);
+    }
+    return [{ id: manifest.trackId, received, total, pending: !isTrackComplete(track) }];
+  });
+}
+
+// Sampled on every change and once a second, so a stalled transfer slows down the shown rate.
+function useTransferStats(inbox: InboxTrack[]): TransferStats | undefined {
+  const [meter] = useState(() => new TransferMeter());
+  const [stats, setStats] = useState<TransferStats>();
+  const latest = useRef(inbox);
+  latest.current = inbox;
+  const pending = inbox.some((track) => track.manifest && !isTrackComplete(track));
+  useEffect(() => {
+    setStats(meter.sample(performance.now(), transferSamples(inbox)));
+  }, [meter, inbox]);
+  useEffect(() => {
+    if (!pending) return;
+    const timer = window.setInterval(() => setStats(meter.sample(performance.now(), transferSamples(latest.current))), TICK_MS);
+    return () => window.clearInterval(timer);
+  }, [meter, pending]);
+  return stats;
 }
 
 // Session takes plus any take found only on disk (e.g. the list was cleared).

@@ -139,7 +139,8 @@ export class PeerLink {
       });
       if (channel.readyState !== "open") return false;
     }
-    channel.send(data);
+    if (data instanceof ArrayBuffer) channel.send(data);
+    else channel.send(data);
     return true;
   }
 

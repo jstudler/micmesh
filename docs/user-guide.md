@@ -22,7 +22,7 @@ The session survives a reload. **Sessions on this device** lists earlier session
 
 ## Join as a guest
 
-- **Scan the QR code** with the phone’s camera, or open the join link. The link carries the host’s key, so the guest can verify it reached the right host (shown as *Verified*).
+- **Scan the QR code** with the phone’s camera, or open the join link. **Share** sends the link through the system share sheet (AirDrop, Messages, …); in browsers without one it copies the link. The link carries the host’s key, so the guest can verify it reached the right host (shown as *Verified*).
 - **Type the code** on the start page under *Join as a microphone*. Without the link the guest can’t verify the host by itself: both screens show a **safety code**. Compare them before accepting.
 
 The host has to **accept** each new device on the Session tab. Devices accepted once are let in again without asking. Declined devices stay out for the rest of the session.
@@ -49,9 +49,19 @@ Each device writes its audio to its own storage while recording. If a guest lose
 
 A guest can also **stop locally**, for example when its battery runs low.
 
+### Name takes
+
+Next to the record button is the name of the next take, prefilled with *Take 1*, *Take 2* …. Click it (hovering outlines it), type a new name and press `Enter`; `Escape` keeps the previous name. The take is recorded under that name.
+
+You can rename a take later in the same way wherever its name is shown: in **Collected takes in this session**, while it records, and at the top of **Align** and **Mix**. Names are trimmed and up to 64 characters long; an empty name keeps the previous one. The new name is used for ZIP, WAV and project exports from the host. Guests keep the name the take had when it started.
+
+The session code and its name appear together at the top (for example *ABC-DEF · Band practice*); guests see the same, and their take list shows which session it belongs to.
+
 ## Collect takes
 
-After a take stops, guests send their tracks to the host automatically. **Collected takes** on the Record tab shows each track’s state: *Uploading*, *Collected* or *On host*. Download single tracks as WAV, or the whole take as a ZIP.
+After a take stops, guests send their tracks to the host automatically. **Collected takes in this session** on the Record tab shows each track’s state: *Uploading*, *Collected* or *On host*. Download single tracks as WAV, or the whole take as a ZIP.
+
+While tracks arrive, the card shows the transfer speed (for example *2.4 MB/s*), how much of everything still on its way has arrived, and an estimate of the time left. The estimate is smoothed over a few seconds and hidden while the speed is unknown or the transfer stalls.
 
 Guests keep their copy until you delete it, so a failed transfer can be repeated.
 
@@ -68,7 +78,8 @@ Devices start a few milliseconds apart and their clocks drift. The **Align** tab
 - `Ctrl`/`⌘` + wheel zooms the timeline. Click the ruler to set the playhead; the detail view below shows the waveforms around it.
 - **M**, **S** and **Ø** mute, solo and invert a track. Gain and **Norm** (normalize) never change the recordings.
 - **Rooms** group devices that heard different sound, each aligned to its own reference.
-- **Aligned stems** downloads a ZIP with one WAV per track, all starting at the same moment, plus project files for **Ableton Live**, **REAPER**, **Audition** and **Audacity**.
+- **Aligned stems** downloads a ZIP with a `<Take> Project` folder: one WAV per track in `Samples/Recorded`, all starting at the same moment, plus project files for **Ableton Live**, **REAPER**, **Audition** and **Audacity**. The folder is a ready Ableton Live project: open the `.als` and save, and Live keeps everything in that folder. Unzip it before opening; the project files find the audio by relative path.
+- Exported from the **Mix** tab (**Export project**), the project also carries the mix. Live gets the faders, pan, mute, solo and, on every track and the Main track, EQ Eight, Compressor, Saturator and Utility set like the mix. REAPER gets volume, pan, mute, solo, polarity and width; Audition volume, pan, mute and solo. The WAVs stay unprocessed, and the `README.txt` in the ZIP lists what each program receives. The sound is close to the Mix tab, not identical.
 
 With only one collected take, Align and Mix open it directly.
 
@@ -76,12 +87,24 @@ With only one collected take, Align and Mix open it directly.
 
 The **Mix** tab is a small mixing console for the aligned take.
 
-- Each strip has **volume**, **pan**, **mute** and **solo**, an **EQ**, a **compressor** and a **saturator**. The master strip sets the overall level.
-- **EQ**: drag a point on the curve to change its frequency and gain. Scroll or pinch on a point to change its width (Q). Click a dimmed point to turn that band on; double-click to reset its gain. The live spectrum behind the curve shows the track while playing. **EQ on/off** bypasses the whole EQ.
+- Each strip has **volume**, **pan**, **mute** and **solo**, plus small knobs for **Lo-cut**, compressor **Thresh**, saturator **Drive** and stereo **Width**, and an **Ø** button that inverts the polarity. **EQ**, **Comp** and **Sat** switch those effects on and off. Width only works on stereo tracks: 0 is mono, 1 unchanged, 2 wide.
+- Click anywhere on a strip to open its **Equalizer**, **compressor** and **saturator** below. The **master** strip has the same effects, applied to the whole mix.
+- Knobs: drag up or down, scroll, or use the arrow keys (`Page Up`/`Page Down` for big steps, `Home`/`End` for the ends). Double-click resets a knob.
+- **Equalizer**: drag a point on the curve to change its frequency and gain; a dimmed point turns on as you grab it. Scroll or pinch on a point to change its width (Q). Double-click a point to reset its gain. The live spectrum behind the curve shows the track while playing. **On/Off** bypasses the whole equalizer.
+- **Compressor**: the curve shows input against output level (threshold, ratio, makeup). While playing, a dot follows the level on the curve and the bar shows the gain reduction, with its recent peak.
 - Keyboard on the curve: `1`–`8` pick a band, arrow keys move it, `Page Up`/`Page Down` change Q, `Shift` for fine steps.
-- **Play** previews the mix. **Bounce mix** writes a stereo 24-bit WAV.
+- **Play** previews the mix. **Bounce mix** writes a stereo 24-bit WAV. **Export project** downloads the same DAW project folder as *Aligned stems* on the Align tab, with this mix rebuilt in Ableton Live, REAPER and Audition (see above).
 
 Mix settings are saved per take on the host.
+
+## Offline editing
+
+Align, Mix preview and Bounce also work without a connection, for takes already collected on the host.
+
+- A few seconds after the page opens, the app saves itself on this device. **Ready for offline editing** appears in the bottom-right corner once everything is saved; until then it shows **Preparing offline editing…**.
+- After that you can disconnect and still align, preview and bounce, and even reload the host page. Recording, inviting and collecting need the connection: the host page shows that it is offline and reconnects by itself.
+- Open the app online once after an update so the new version is saved; **Reload to keep offline editing** means a newer version was saved and the page should be reloaded while online.
+- The browser may clear saved data when the device runs low on space. Only the production site (not `npm run dev`) saves itself for offline use.
 
 ## Keyboard shortcuts
 

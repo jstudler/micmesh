@@ -31,6 +31,7 @@ import type { Overview } from "../align/protocol";
 import { pickReference, planRooms, type RoomTrack } from "../align/rooms";
 import { metadataMapping, trackTiming, type TakeClocks } from "../align/stage1";
 import { NameField, NumberField } from "../align/ui/fields";
+import { TakeNameField } from "./TakeNameField";
 import { Timeline, clampView, fitView, type LaneGroup, type Playback, type View } from "../align/ui/Timeline";
 import { exportAlignedZip, type ExportTrack } from "./exporter";
 
@@ -77,6 +78,7 @@ function describe(id: string, auto: AutoAlignment | undefined, manual: boolean, 
 export function AlignPanel({
   takeId,
   takeName,
+  onRename,
   tracks,
   clocks,
   extra,
@@ -84,6 +86,7 @@ export function AlignPanel({
 }: {
   takeId: string;
   takeName: string;
+  onRename?: (name: string) => void;
   tracks: ExportTrack[];
   clocks?: TakeClocks;
   extra: Record<string, unknown>;
@@ -559,7 +562,7 @@ export function AlignPanel({
       <div className="align-head">
         <div>
           <p className="card-kicker">ALIGN</p>
-          <h3>{takeName}</h3>
+          <h3>{onRename ? <TakeNameField value={takeName} testId="align-take-name" onCommit={onRename} /> : takeName}</h3>
         </div>
         <button className="button-text" type="button" onClick={onClose}>
           Close

@@ -5,21 +5,29 @@ export type EqBand = { on: boolean; type: EqType; freq: number; gainDb: number; 
 export type CompressorParams = { on: boolean; thresholdDb: number; ratio: number; attackMs: number; releaseMs: number; makeupDb: number };
 export type SaturatorParams = { on: boolean; driveDb: number; mix: number };
 
-export type TrackMix = {
-  name: string;
-  gainDb: number;
-  pan: number;
-  width: number;
-  mute: boolean;
-  solo: boolean;
-  normalizeDb: number;
+// The processing every channel and the master share: EQ → compressor → saturator → utility.
+export type Chain = {
   eqOn: boolean;
   eq: EqBand[];
   compressor: CompressorParams;
   saturator: SaturatorParams;
+  // Stereo width 0 (mono) … 1 (as is) … 2 (wider), and polarity flip.
+  width: number;
+  invert: boolean;
 };
 
-export type MixSettings = { v: 1; master: { gainDb: number }; tracks: Record<string, TrackMix> };
+export type MasterMix = Chain & { gainDb: number };
+
+export type TrackMix = Chain & {
+  name: string;
+  gainDb: number;
+  pan: number;
+  mute: boolean;
+  solo: boolean;
+  normalizeDb: number;
+};
+
+export type MixSettings = { v: 1; master: MasterMix; tracks: Record<string, TrackMix> };
 
 type Range = readonly [min: number, max: number];
 
@@ -54,25 +62,28 @@ export function defaultBand(index: number): EqBand {
   return { on: false, type, freq: DEFAULT_FREQS[index] ?? 1000, gainDb: 0, q: 0.71 };
 }
 
-export function defaultTrackMix(name: string): TrackMix {
+export function defaultChain(): Chain {
   return {
-    name: name.slice(0, MAX_NAME),
-    gainDb: 0,
-    pan: 0,
-    width: 1,
-    mute: false,
-    solo: false,
-    normalizeDb: 0,
     eqOn: true,
     eq: Array.from({ length: EQ_BANDS }, (_, i) => defaultBand(i)),
     compressor: { on: false, thresholdDb: -18, ratio: 3, attackMs: 10, releaseMs: 150, makeupDb: 0 },
     saturator: { on: false, driveDb: 6, mix: 1 },
+    width: 1,
+    invert: false,
   };
+}
+
+export function defaultTrackMix(name: string): TrackMix {
+  return { ...defaultChain(), name: name.slice(0, MAX_NAME), gainDb: 0, pan: 0, mute: false, solo: false, normalizeDb: 0 };
+}
+
+export function defaultMaster(): MasterMix {
+  return { ...defaultChain(), gainDb: 0 };
 }
 
 // Tracks has no prototype so untrusted ids can never reach Object.prototype.
 export function defaultMix(): MixSettings {
-  return { v: 1, master: { gainDb: 0 }, tracks: Object.create(null) as Record<string, TrackMix> };
+  return { v: 1, master: defaultMaster(), tracks: Object.create(null) as Record<string, TrackMix> };
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -93,20 +104,15 @@ function sanitizeBand(json: unknown, fallback: EqBand): EqBand {
   };
 }
 
-export function sanitizeTrack(json: unknown): TrackMix {
-  const j = isRecord(json) ? json : {};
-  const d = defaultTrackMix(typeof j.name === "string" ? j.name : "");
+// Fields missing from older saved mixes fall back to the defaults.
+function sanitizeChain(j: Record<string, unknown>): Chain {
+  const d = defaultChain();
   const eq = Array.isArray(j.eq) ? j.eq : [];
   const c = isRecord(j.compressor) ? j.compressor : {};
   const s = isRecord(j.saturator) ? j.saturator : {};
   return {
-    name: d.name,
-    gainDb: num(j.gainDb, LIMITS.gainDb, d.gainDb),
-    pan: num(j.pan, LIMITS.pan, d.pan),
     width: num(j.width, LIMITS.width, d.width),
-    mute: bool(j.mute, d.mute),
-    solo: bool(j.solo, d.solo),
-    normalizeDb: num(j.normalizeDb, LIMITS.normalizeDb, d.normalizeDb),
+    invert: bool(j.invert, d.invert),
     eqOn: bool(j.eqOn, d.eqOn),
     eq: d.eq.map((band, i) => sanitizeBand(eq[i], band)),
     compressor: {
@@ -125,10 +131,29 @@ export function sanitizeTrack(json: unknown): TrackMix {
   };
 }
 
+export function sanitizeTrack(json: unknown): TrackMix {
+  const j = isRecord(json) ? json : {};
+  const d = defaultTrackMix(typeof j.name === "string" ? j.name : "");
+  return {
+    ...sanitizeChain(j),
+    name: d.name,
+    gainDb: num(j.gainDb, LIMITS.gainDb, d.gainDb),
+    pan: num(j.pan, LIMITS.pan, d.pan),
+    mute: bool(j.mute, d.mute),
+    solo: bool(j.solo, d.solo),
+    normalizeDb: num(j.normalizeDb, LIMITS.normalizeDb, d.normalizeDb),
+  };
+}
+
+export function sanitizeMaster(json: unknown): MasterMix {
+  const j = isRecord(json) ? json : {};
+  return { ...sanitizeChain(j), gainDb: num(j.gainDb, LIMITS.gainDb, 0) };
+}
+
 export function sanitizeMix(json: unknown): MixSettings {
   const mix = defaultMix();
   if (!isRecord(json)) return mix;
-  if (isRecord(json.master)) mix.master.gainDb = num(json.master.gainDb, LIMITS.gainDb, 0);
+  mix.master = sanitizeMaster(json.master);
   if (isRecord(json.tracks)) {
     const tracks = json.tracks;
     const ids = Object.keys(tracks).filter(validTrackId).slice(0, MAX_TRACKS);

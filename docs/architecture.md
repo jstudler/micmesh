@@ -70,6 +70,7 @@ is drawn to keep the diagram readable.
 | Cloudflare Realtime STUN/TURN | Cloudflare | Lets browsers find a network path to each other; relays WebRTC traffic only when a direct path fails | [worker/index.ts](../worker/index.ts), [src/net/ice.ts](../src/net/ice.ts) |
 | Host page (`/host`) | Host browser | Creates the session, verifies and approves guests, starts and stops takes, stores received tracks | [src/pages/HostPage.tsx](../src/pages/HostPage.tsx) |
 | Guest page (`/join/<CODE>`) | Guest browser | Connects to the host, verifies it, follows recording commands, records locally, uploads tracks | [src/pages/JoinPage.tsx](../src/pages/JoinPage.tsx) |
+| Service worker (`/sw.js`) | Every browser, production builds | Caches the app and its workers so Align, Mix and Bounce work offline (§8.1) | [src/offline/](../src/offline/) |
 
 The `Session` class was called `Room` before; a Durable Object migration in
 [cloudflare.config.ts](../cloudflare.config.ts) renames `Room` to `Session`
@@ -704,6 +705,31 @@ Failure handling:
 | Ping/pong | under 100 bytes each, once per second |
 | Signaling, per connection | a few KB of SDP and ICE candidates |
 
+### 7.6 DAW project export
+
+The aligned export ([src/rec/exporter.ts](../src/rec/exporter.ts),
+[src/rec/projectExport.ts](../src/rec/projectExport.ts)) renders every included
+track onto one timeline in the align worker (OPFS `exports/`), then streams a
+ZIP laid out as an Ableton Live project, so saving the set in Live keeps it in
+place instead of creating a new project folder:
+
+```text
+<Take> Project/
+  <Take>.als  .rpp  .sesx  .lof   project files (src/export/daw)
+  README.txt  project.json
+  Ableton Project Info/About.txt  marks the folder as a Live project
+  Samples/Recorded/NN <track>.wav
+```
+
+Stems carry the alignment's gain and polarity. With mix settings (export from
+the Mix tab) they stay the same; the mix is rebuilt per DAW instead: Live gets
+mixer volume/pan/mute/solo plus EQ Eight, Compressor, Saturator and Utility on
+every track and the Main track; REAPER gets volume, pan, mute, solo, polarity
+and width (no plug-ins: ReaEQ/ReaComp state is binary); Audition gets volume,
+pan, mute and solo. Like the DAWs, the Mix tab applies the fader after the
+inserts, so levels into the compressor and saturator match. The generated files are checked for well-formedness in unit tests
+but not in the programs themselves.
+
 ## 8. Where data lives
 
 ```mermaid
@@ -752,6 +778,31 @@ can be host and guest at different times, so it may hold both sets.
 | SDP and ICE candidates (contain IP addresses) | Yes, relayed unchanged | No |
 | `hello`, approval, control messages, levels | No (via TURN only if relayed, encrypted) | No |
 | Recorded audio and manifests | No (via TURN only if relayed, encrypted) | No |
+
+### 8.1 Offline cache
+
+The production build includes a service worker, `/sw.js`, built from
+[src/offline/sw.ts](../src/offline/sw.ts) by the `micmesh:offline-precache`
+plugin in [vite.config.ts](../vite.config.ts). The plugin runs only in the
+client build and embeds the list of files to cache, taken from the bundle
+(entry chunk, CSS, the Align, Mix, recorder and writer workers, the Mix,
+capture and meter worklets, `index.html` as `/`) and the public dir (icons;
+not `_headers`). The cache, `micmesh-offline-<hash>`, is named after a hash of
+those files, so every build gets its own.
+
+| Step | What happens |
+| --- | --- |
+| Startup + 3 s | The page registers `/sw.js` (served with `Cache-Control: no-cache`). Dev servers never register it. |
+| Install | Fetches every listed file; any failure (or an HTML fallback for a script) deletes the partial cache and fails the install. |
+| Activate | Deletes older `micmesh-offline-*` caches and takes control of open pages. |
+| Readiness | The page asks the controlling worker over a `MessageChannel`; it shows "Ready for offline editing" only if every file is cached and the list contains the page's own entry chunk. |
+
+Requests: only same-origin `GET`s are handled. `/api/*` (REST and WebSocket
+signaling), other methods and other origins always go to the network.
+Navigations are network-first and fall back to the cached `/` offline; listed
+files are cache-first. Nothing else is cached. Takes stay in OPFS and
+localStorage (above), so the host page lists them offline while signaling
+reconnects.
 
 ## 9. Reconnection and recovery
 

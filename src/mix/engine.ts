@@ -1,9 +1,15 @@
-import { Biquad, bandSections } from "./biquad";
+import { Biquad, bandSections, type FloatArray } from "./biquad";
 import { Compressor, Saturator } from "./dynamics";
-import { EQ_BANDS, dbToGain, defaultTrackMix, faderGain, type EqType, type MixSettings } from "./params";
+import { EQ_BANDS, dbToGain, defaultTrackMix, faderGain, type Chain, type EqType, type MixSettings } from "./params";
+
+// Track ids are never empty, so the master bus uses the empty id (tap, meters).
+export const MASTER_ID = "";
+const MASTER_TAP = -2;
 
 export type TrackInput = { id: string; channels: 1 | 2 };
 export type Meters = { tracks: Record<string, number>; master: number };
+// Compressor metering; only tracks whose compressor is on are listed.
+export type DynamicsMeters = { tracks: Record<string, CompMeter>; master: CompMeter | null };
 
 const RAMP_SECONDS = 0.01;
 const MAX_SECTIONS = 4;
@@ -58,14 +64,77 @@ class EqSlot {
   readonly sections = Array.from({ length: MAX_SECTIONS }, () => new Biquad(2));
 }
 
-class Track {
-  channels: 1 | 2 = 1;
+export type CompMeter = { reductionDb: number; levelDb: number };
+
+// EQ → compressor → saturator, shared by every track and the master bus.
+class ChainState {
   readonly eq = Array.from({ length: EQ_BANDS }, () => new EqSlot());
   readonly compressor: Compressor;
   readonly saturator = new Saturator();
   eqOn = true;
   compressorOn = false;
   saturatorOn = false;
+
+  constructor(private readonly sampleRate: number) {
+    this.compressor = new Compressor(sampleRate);
+  }
+
+  configure(chain: Chain) {
+    chain.eq.slice(0, EQ_BANDS).forEach((band, i) => {
+      const slot = this.eq[i];
+      const key = band.on ? `${band.type}|${band.freq}|${band.q}|${band.gainDb}` : "";
+      if (key === slot.key) return;
+      const sections = bandSections(band, this.sampleRate);
+      if (slot.type !== band.type || slot.count === 0) for (const s of slot.sections) s.reset();
+      sections.forEach((c, k) => slot.sections[k].setCoefficients(c));
+      slot.key = key;
+      slot.type = band.type;
+      slot.count = sections.length;
+    });
+    const eqOn = chain.eqOn !== false;
+    if (eqOn && !this.eqOn) this.resetEq();
+    this.eqOn = eqOn;
+    if (chain.compressor.on && !this.compressorOn) this.compressor.reset();
+    this.compressorOn = chain.compressor.on;
+    this.compressor.setParams(chain.compressor);
+    this.saturatorOn = chain.saturator.on;
+    this.saturator.setParams(chain.saturator);
+  }
+
+  private resetEq() {
+    for (const slot of this.eq) for (const s of slot.sections) s.reset();
+  }
+
+  reset() {
+    this.resetEq();
+    this.compressor.reset();
+  }
+
+  equalize(a: FloatArray, b: FloatArray | null, offset: number, n: number) {
+    if (!this.eqOn) return;
+    for (const slot of this.eq)
+      for (let s = 0; s < slot.count; s++) {
+        slot.sections[s].process(a, offset, n, 0);
+        if (b) slot.sections[s].process(b, offset, n, 1);
+      }
+  }
+
+  dynamics(a: FloatArray, b: FloatArray | null, offset: number, n: number) {
+    if (this.compressorOn) this.compressor.process(a, b, offset, n);
+    if (this.saturatorOn) {
+      this.saturator.process(a, offset, n);
+      if (b) this.saturator.process(b, offset, n);
+    }
+  }
+
+  meter(): CompMeter | undefined {
+    return this.compressorOn ? this.compressor.takeMeter() : undefined;
+  }
+}
+
+class Track {
+  channels: 1 | 2 = 1;
+  readonly chain: ChainState;
   dirty = false;
   peak = 0;
   readonly pre: Ramp;
@@ -74,7 +143,7 @@ class Track {
   readonly right: Ramp;
 
   constructor(sampleRate: number, ramp: number) {
-    this.compressor = new Compressor(sampleRate);
+    this.chain = new ChainState(sampleRate);
     this.pre = new Ramp(ramp);
     this.width = new Ramp(ramp);
     this.left = new Ramp(ramp);
@@ -82,8 +151,7 @@ class Track {
   }
 
   reset() {
-    for (const slot of this.eq) for (const s of slot.sections) s.reset();
-    this.compressor.reset();
+    this.chain.reset();
     this.dirty = false;
   }
 }
@@ -106,6 +174,8 @@ export class MixEngine {
   private order: Track[] = [];
   private ids: string[] = [];
   private readonly master: Ramp;
+  private readonly masterWidth: Ramp;
+  private readonly masterChain: ChainState;
   private masterPeak = 0;
   private initialised = false;
   private tapId: string | undefined;
@@ -124,6 +194,8 @@ export class MixEngine {
     this.g1 = new Float64Array(maxBlock);
     this.g2 = new Float64Array(maxBlock);
     this.master = new Ramp(this.rampLength);
+    this.masterWidth = new Ramp(this.rampLength);
+    this.masterChain = new ChainState(sampleRate);
   }
 
   setSettings(settings: MixSettings, trackOrder: readonly TrackInput[]) {
@@ -138,37 +210,26 @@ export class MixEngine {
         track.channels = channels;
         track.reset();
       }
-      mix.eq.slice(0, EQ_BANDS).forEach((band, i) => {
-        const slot = track.eq[i];
-        const key = band.on ? `${band.type}|${band.freq}|${band.q}|${band.gainDb}` : "";
-        if (key === slot.key) return;
-        const sections = bandSections(band, this.sampleRate);
-        if (slot.type !== band.type || slot.count === 0) for (const s of slot.sections) s.reset();
-        sections.forEach((c, k) => slot.sections[k].setCoefficients(c));
-        slot.key = key;
-        slot.type = band.type;
-        slot.count = sections.length;
-      });
-      if (mix.eqOn !== false && !track.eqOn) for (const slot of track.eq) for (const s of slot.sections) s.reset();
-      track.eqOn = mix.eqOn !== false;
-      if (mix.compressor.on && !track.compressorOn) track.compressor.reset();
-      track.compressorOn = mix.compressor.on;
-      track.compressor.setParams(mix.compressor);
-      track.saturatorOn = mix.saturator.on;
-      track.saturator.setParams(mix.saturator);
+      track.chain.configure(mix);
       const audible = !mix.mute && (!anySolo || mix.solo) ? 1 : 0;
       const [l, r] = panGains(mix.pan, channels);
       const immediate = !existing;
-      track.pre.set(faderGain(mix.gainDb) * dbToGain(mix.normalizeDb), immediate);
+      // Polarity commutes with every insert (the EQ is linear, the dynamics are odd), so it rides on the trim.
+      // The fader sits after the inserts, as in a DAW, so exported projects sound the same.
+      track.pre.set(dbToGain(mix.normalizeDb) * (mix.invert ? -1 : 1), immediate);
       track.width.set(mix.width, immediate);
-      track.left.set(audible * l, immediate);
-      track.right.set(audible * r, immediate);
+      const fader = audible * faderGain(mix.gainDb);
+      track.left.set(fader * l, immediate);
+      track.right.set(fader * r, immediate);
       return track;
     });
     this.ids = trackOrder.map((t) => t.id);
-    this.tapIndex = this.tapId === undefined ? -1 : this.ids.indexOf(this.tapId);
+    this.tapIndex = this.tapIndexOf(this.tapId);
     this.tracks = next;
-    this.master.set(faderGain(settings.master.gainDb), !this.initialised);
+    const master = settings.master;
+    this.masterChain.configure(master);
+    this.masterWidth.set(master.width, !this.initialised);
+    this.master.set(faderGain(master.gainDb) * (master.invert ? -1 : 1), !this.initialised);
     this.initialised = true;
   }
 
@@ -177,26 +238,30 @@ export class MixEngine {
     for (let pos = 0; pos < frames; pos += this.maxBlock) this.chunk(inputs, pos, Math.min(this.maxBlock, frames - pos), outL, outR);
   }
 
-  // Taps one track's post-EQ (pre-dynamics, mono-summed) signal for the spectrum analyser.
+  private tapIndexOf(id: string | undefined) {
+    return id === undefined ? -1 : id === MASTER_ID ? MASTER_TAP : this.ids.indexOf(id);
+  }
+
+  // Taps one track's (or with MASTER_ID the master bus's) post-EQ, pre-dynamics, mono-summed signal for the spectrum analyser.
   setTap(id: string | undefined) {
     this.tapId = id;
-    this.tapIndex = id === undefined ? -1 : this.ids.indexOf(id);
+    this.tapIndex = this.tapIndexOf(id);
     this.tapRing.fill(0);
   }
 
   // The latest TAP_SIZE tapped samples, oldest first; undefined when nothing is tapped.
   readTap(dst: Float32Array = new Float32Array(TAP_SIZE)): Float32Array | undefined {
-    if (this.tapIndex < 0) return undefined;
+    if (this.tapIndex === -1) return undefined;
     const ring = this.tapRing;
     dst.set(ring.subarray(this.tapPos), 0);
     dst.set(ring.subarray(0, this.tapPos), TAP_SIZE - this.tapPos);
     return dst;
   }
 
-  private writeTap(a: Float64Array | null, b: Float64Array | null, n: number) {
+  private writeTap(a: FloatArray | null, b: FloatArray | null, n: number, offset = 0) {
     const ring = this.tapRing;
     let pos = this.tapPos;
-    for (let i = 0; i < n; i++) {
+    for (let i = offset; i < offset + n; i++) {
       ring[pos] = a && b ? (a[i] + b[i]) * 0.5 : 0;
       pos = (pos + 1) & (TAP_SIZE - 1);
     }
@@ -215,13 +280,14 @@ export class MixEngine {
     return { tracks, master };
   }
 
-  // Current compressor gain reduction (dB, ≤ 0) per track; 0 when bypassed.
-  reductions(): Record<string, number> {
-    const out: Record<string, number> = Object.create(null);
+  // Deepest gain reduction and loudest detector level per compressor since the last call.
+  dynamics(): DynamicsMeters {
+    const tracks: Record<string, CompMeter> = Object.create(null);
     this.order.forEach((track, k) => {
-      out[this.ids[k]] = track.compressorOn ? track.compressor.reductionDb : 0;
+      const meter = track.chain.meter();
+      if (meter) tracks[this.ids[k]] = meter;
     });
-    return out;
+    return { tracks, master: this.masterChain.meter() ?? null };
   }
 
   private chunk(inputs: readonly (readonly Float32Array[])[], pos: number, n: number, outL: Float32Array, outR: Float32Array) {
@@ -248,19 +314,9 @@ export class MixEngine {
       for (let i = 0; i < n; i++) a[i] = inL[pos + i] * g0[i];
       if (stereo) for (let i = 0; i < n; i++) b[i] = inR[pos + i] * g0[i];
 
-      if (track.eqOn)
-        for (const slot of track.eq) {
-          for (let s = 0; s < slot.count; s++) {
-            slot.sections[s].process(a, 0, n, 0);
-            if (stereo) slot.sections[s].process(b, 0, n, 1);
-          }
-        }
+      track.chain.equalize(a, stereo ? b : null, 0, n);
       if (k === this.tapIndex) this.writeTap(a, stereo ? b : a, n);
-      if (track.compressorOn) track.compressor.process(a, stereo ? b : null, 0, n);
-      if (track.saturatorOn) {
-        track.saturator.process(a, 0, n);
-        if (stereo) track.saturator.process(b, 0, n);
-      }
+      track.chain.dynamics(a, stereo ? b : null, 0, n);
 
       track.left.fill(g1, n);
       track.right.fill(g2, n);
@@ -288,11 +344,19 @@ export class MixEngine {
       }
       track.peak = peak;
     }
+    const chain = this.masterChain;
+    chain.equalize(outL, outR, pos, n);
+    if (this.tapIndex === MASTER_TAP) this.writeTap(outL, outR, n, pos);
+    chain.dynamics(outL, outR, pos, n);
     this.master.fill(g0, n);
+    this.masterWidth.fill(g1, n);
     let peak = this.masterPeak;
+    // Mid/side width: 0 folds to mono, 1 leaves the image, 2 doubles the side signal.
     for (let i = 0; i < n; i++) {
-      const l = (outL[pos + i] *= g0[i]);
-      const r = (outR[pos + i] *= g0[i]);
+      const mid = (outL[pos + i] + outR[pos + i]) * 0.5;
+      const side = (outL[pos + i] - outR[pos + i]) * 0.5 * g1[i];
+      const l = (outL[pos + i] = (mid + side) * g0[i]);
+      const r = (outR[pos + i] = (mid - side) * g0[i]);
       peak = Math.max(peak, Math.abs(l), Math.abs(r));
     }
     this.masterPeak = peak;

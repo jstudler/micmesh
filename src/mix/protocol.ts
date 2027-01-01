@@ -1,6 +1,6 @@
 import type { Mapping } from "../align/model";
 import type { TrackManifest, TrackRoot } from "../rec/types";
-import type { TrackInput } from "./engine";
+import type { CompMeter, TrackInput } from "./engine";
 import type { MixSettings } from "./params";
 
 export type MixTrackRef = { root: TrackRoot; manifest: TrackManifest; mapping: Mapping; gain: number };
@@ -37,7 +37,9 @@ export type WorkletReply =
       playing: boolean;
       tracks: Record<string, number>;
       master: number;
-      reductions: Record<string, number>;
+      // Compressors that are on: deepest gain reduction and loudest detector level since the last message.
+      dynamics: Record<string, CompMeter>;
+      masterDynamics: CompMeter | null;
     }
   | { type: "ended"; gen: number }
   | { type: "spectrum"; id: string; samples: Float32Array };

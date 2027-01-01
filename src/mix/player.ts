@@ -1,5 +1,6 @@
 import workletUrl from "./mix.worklet.ts?worker&url";
 import MixWorker from "./mix.worker.ts?worker";
+import { MASTER_ID, type CompMeter } from "./engine";
 import type { MixSettings } from "./params";
 import type { MixPlan } from "./plan";
 import type { MixTrackRef, MixWorkerReply, MixWorkerRequest, WorkletReply, WorkletRequest } from "./protocol";
@@ -8,7 +9,8 @@ import type { MixTrackRef, MixWorkerReply, MixWorkerRequest, WorkletReply, Workl
 export type LiveMeters = {
   tracks: Record<string, number>;
   master: number;
-  reductions: Record<string, number>;
+  // Compressor meters by track id; MASTER_ID holds the master bus.
+  dynamics: Record<string, CompMeter>;
   at: number;
   read: boolean;
 };
@@ -36,7 +38,7 @@ export class MixPlayer {
   readonly meters: LiveMeters = {
     tracks: Object.create(null),
     master: 0,
-    reductions: Object.create(null),
+    dynamics: Object.create(null),
     at: 0,
     read: true,
   };
@@ -141,14 +143,21 @@ export class MixPlayer {
   private fromWorklet(message: WorkletReply) {
     if (message.type === "meters") {
       const meters = this.meters;
+      const dynamics: Record<string, CompMeter> = Object.assign(Object.create(null), message.dynamics);
+      if (message.masterDynamics) dynamics[MASTER_ID] = message.masterDynamics;
       if (meters.read) {
         meters.tracks = message.tracks;
         meters.master = message.master;
-        meters.reductions = message.reductions;
+        meters.dynamics = dynamics;
       } else {
         for (const [id, peak] of Object.entries(message.tracks)) meters.tracks[id] = Math.max(meters.tracks[id] ?? 0, peak);
         meters.master = Math.max(meters.master, message.master);
-        for (const [id, db] of Object.entries(message.reductions)) meters.reductions[id] = Math.min(meters.reductions[id] ?? 0, db);
+        for (const [id, m] of Object.entries(dynamics)) {
+          const held = meters.dynamics[id];
+          meters.dynamics[id] = held
+            ? { reductionDb: Math.min(held.reductionDb, m.reductionDb), levelDb: Math.max(held.levelDb, m.levelDb) }
+            : m;
+        }
       }
       meters.read = false;
       meters.at = performance.now();

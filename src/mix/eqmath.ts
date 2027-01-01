@@ -13,6 +13,11 @@ export const freqToX = (freq: number, width: number, fmin: number, fmax: number)
 export const xToFreq = (x: number, width: number, fmin: number, fmax: number) => clamp(fmin * Math.pow(fmax / fmin, x / width), fmin, fmax);
 
 export const dbToY = (db: number, height: number) => height / 2 - (clamp(db, -DISPLAY_DB, DISPLAY_DB) / DISPLAY_DB) * (height / 2 - PAD);
+// Unclamped (apart from a finite margin), for lines that may leave the plot and get clipped.
+export const dbToYOpen = (db: number, height: number) => {
+  const y = height / 2 - (db / DISPLAY_DB) * (height / 2 - PAD);
+  return Number.isNaN(y) ? height / 2 : clamp(y, -height, 2 * height);
+};
 export const yToDb = (y: number, height: number) => ((height / 2 - y) / (height / 2 - PAD)) * DISPLAY_DB;
 
 // Q moves in sixth-octave-like ratios: six steps double it.

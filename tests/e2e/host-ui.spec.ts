@@ -1,6 +1,8 @@
 import { expect, test } from "@playwright/test";
+import { unzipSync } from "fflate";
 import {
   collected,
+  downloadBytes,
   guestCards,
   hostSession,
   joinGuest,
@@ -38,10 +40,10 @@ test("tabs flag waiting devices, and the session name reaches guests", async ({ 
     .click();
   await expect(host.getByRole("tab", { name: /^Session/ }).locator(".tab-badge")).toHaveCount(0);
 
-  await expect(guest.getByText(/JOINING SESSION · Band practice/)).toBeVisible();
+  await expect(guest.getByTestId("session-name")).toHaveText(" · Band practice");
   await host.getByLabel("Session name").fill("Gig");
   await host.getByLabel("Session name").press("Enter");
-  await expect(guest.getByText(/JOINING SESSION · Gig/)).toBeVisible();
+  await expect(guest.getByTestId("session-name")).toHaveText(" · Gig");
 
   // The chosen tab survives a reload.
   await openTab(host, "Align");
@@ -169,4 +171,103 @@ test("cards fit their content and labels stay on one line on a phone", async ({ 
   expect((await tag.boundingBox())!.height).toBeLessThan(lineHeight * 1.6);
   // The storage card is a single line of text plus two links, not a 252px block.
   expect((await host.getByTestId("storage-panel").boundingBox())!.height).toBeLessThan(200);
+});
+
+test("Share opens the system share sheet with the join link, and copies it where there is none", async ({ browser }) => {
+  const { host } = await hostSession(browser);
+  const path = await joinPath(host);
+  await host.evaluate(() => {
+    const w = window as unknown as { shared: unknown[]; copied: string[] };
+    w.shared = [];
+    w.copied = [];
+    Object.defineProperty(navigator, "share", { configurable: true, value: async (data: unknown) => void w.shared.push(data) });
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (text: string) => void w.copied.push(text) },
+    });
+  });
+  const share = host.locator(".link-row").getByRole("button", { name: "Share" });
+  await share.click();
+  const shared = await host.evaluate(() => (window as unknown as { shared: { url: string }[] }).shared);
+  expect(shared).toHaveLength(1);
+  expect(new URL(shared[0].url).pathname + new URL(shared[0].url).hash).toBe(path);
+
+  // Without a share sheet (desktop Firefox) the link is copied instead.
+  await host.evaluate(() => Object.defineProperty(navigator, "share", { configurable: true, value: undefined }));
+  await share.click();
+  await expect(host.locator(".link-row").getByRole("button", { name: "Copied" })).toBeVisible();
+  const copied = await host.evaluate(() => (window as unknown as { copied: string[] }).copied);
+  expect(copied).toHaveLength(1);
+  expect(copied[0]).toContain(path);
+});
+
+test("takes can be named before recording and renamed in the collection, Align and Mix", async ({ browser }) => {
+  const { host, code } = await hostSession(browser);
+  await host.getByLabel("Session name").fill("Gig");
+  await host.getByLabel("Session name").press("Enter");
+  await expect(host.locator("#session-title")).toHaveText(`${code.slice(0, 3)}-${code.slice(3)}`);
+  await expect(host.getByTestId("session-name")).toHaveText(" · Gig");
+  await expect(host.getByRole("heading", { level: 2, name: `${code.slice(0, 3)}-${code.slice(3)} · Gig` })).toBeVisible();
+
+  await turnOnFirstChannel(host, "device-host");
+  const guest = await joinGuest(browser, host);
+  await turnOnFirstChannel(guest, "device-local");
+  await expect(guest.getByTestId("takes-session")).toContainText(`SESSION ${code.slice(0, 3)}-${code.slice(3)} · Gig`);
+  await expect(guest.getByRole("heading", { name: "Takes started by the host" })).toBeVisible();
+
+  await openTab(host, "Record");
+  await expect(host.getByRole("heading", { name: "Collected takes in this session" })).toBeVisible();
+  const next = host.getByRole("textbox", { name: "Next take name" });
+  await expect(next).toHaveValue("Take 1");
+  // Escape restores the suggestion.
+  await next.fill("Nope");
+  await next.press("Escape");
+  await expect(next).toHaveValue("Take 1");
+  await next.fill("  Sound   check ");
+  await next.press("Enter");
+  await expect(next).toHaveValue("Sound check");
+
+  await record(host, 3, [guest]);
+  await expect(collected(host, "done")).toHaveCount(2, { timeout: 30_000 });
+  await expect(host.getByTestId("transfer-stats")).toHaveCount(0);
+  const take = host.getByTestId("collection-panel").locator('[data-testid^="take-"]').first();
+  await expect(take).toHaveAttribute("data-take-name", "Sound check");
+  await expect(next).toHaveValue("Take 2");
+
+  const name = take.getByRole("textbox", { name: "Take name" });
+  await name.fill("");
+  await name.press("Enter");
+  await expect(name).toHaveValue("Sound check");
+  await name.fill("First song");
+  await name.press("Enter");
+  await expect(take).toHaveAttribute("data-take-name", "First song");
+
+  await openTab(host, "Align");
+  await expect(host.getByTestId("single-take-align")).toContainText("First song");
+  const alignName = host.getByTestId("align-take-name");
+  await expect(alignName).toHaveValue("First song");
+  await alignName.fill("Opener");
+  await alignName.press("Enter");
+
+  await openTab(host, "Mix");
+  const mixName = host.getByTestId("mix-take-name");
+  await expect(mixName).toHaveValue("Opener");
+  await mixName.fill("Opener (live)");
+  await mixName.blur();
+
+  // Stored with the session, so it survives a reload, and names the export.
+  await host.addInitScript(() => delete (window as { showSaveFilePicker?: unknown }).showSaveFilePicker);
+  await host.reload();
+  await openTab(host, "Record");
+  const renamed = host.getByTestId("collection-panel").locator('[data-take-name="Opener (live)"]');
+  await expect(renamed).toHaveCount(1);
+  const [download] = await Promise.all([host.waitForEvent("download"), renamed.getByRole("button", { name: "ZIP ↓" }).click()]);
+  expect(download.suggestedFilename()).toBe("Opener (live).zip");
+  const files = unzipSync(new Uint8Array(await downloadBytes(download)));
+  expect(JSON.parse(new TextDecoder().decode(files["project.json"])).take).toBe("Opener (live)");
+  expect(
+    Object.keys(files)
+      .filter((file) => file.endsWith(".wav"))
+      .every((file) => file.startsWith("Opener (live)")),
+  ).toBe(true);
 });

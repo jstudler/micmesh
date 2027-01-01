@@ -72,7 +72,13 @@ test("host and guest recordings are aligned and exported as stems that line up",
   const [download] = await Promise.all([host.waitForEvent("download"), panel.getByRole("button", { name: "Aligned stems ↓" }).click()]);
   expect(download.suggestedFilename()).toMatch(/\(aligned\)\.zip$/);
   const files = unzipSync(new Uint8Array(await downloadBytes(download)));
-  const project = JSON.parse(new TextDecoder().decode(files["project.json"])) as {
+  // Everything sits in one Live project folder.
+  const names = Object.keys(files);
+  const root = names.find((name) => name.endsWith("/project.json"))!.replace(/project\.json$/, "");
+  expect(root).toMatch(/^[^/]+ Project\/$/);
+  expect(names.every((name) => name.startsWith(root))).toBe(true);
+  expect(names).toContain(`${root}Ableton Project Info/About.txt`);
+  const project = JSON.parse(new TextDecoder().decode(files[`${root}project.json`])) as {
     tracks: { file: string }[];
     aligned: { projectRate: number; frames: number; tracks: { trackId: string; offsetMs: number; gainDb: number }[] };
   };
@@ -81,21 +87,20 @@ test("host and guest recordings are aligned and exported as stems that line up",
   expect(project.aligned.tracks.find((track) => track.trackId === guestId)?.gainDb).toBe(guestGain);
 
   // DAW projects next to the stems, referencing them by relative path.
-  const names = Object.keys(files);
   for (const extension of [".als", ".rpp", ".sesx", ".lof"]) expect(names.filter((name) => name.endsWith(extension))).toHaveLength(1);
   const als = files[names.find((name) => name.endsWith(".als"))!];
   expect([als[0], als[1]]).toEqual([0x1f, 0x8b]);
   const rpp = new TextDecoder().decode(files[names.find((name) => name.endsWith(".rpp"))!]);
   for (const { file } of project.tracks) {
-    expect(file).toMatch(/^stems\//);
+    expect(file).toMatch(/^Samples\/Recorded\//);
     expect(rpp).toContain(file);
   }
 
   const stems = project.tracks.map(({ file }) => {
-    const info = wavInfo(Buffer.from(files[file]));
+    const info = wavInfo(Buffer.from(files[root + file]));
     expect(info.frames).toBe(project.aligned.frames);
     expect(info.sampleRate).toBe(48_000);
-    return decode24(files[file]);
+    return decode24(files[root + file]);
   });
 
   // Wherever both stems have sound, they must line up within 5 ms.

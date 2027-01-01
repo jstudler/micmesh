@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type RefObject } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type RefObject } from "react";
 import { bandSections, magnitudeDb } from "./biquad";
 import { Param, fmtDb, fmtFreq } from "./controls";
 import {
@@ -6,6 +6,7 @@ import {
   clamp,
   clampGain,
   dbToY,
+  dbToYOpen,
   freqToX,
   nearestPoint,
   spectrumColumns,
@@ -146,6 +147,7 @@ function EqCurve({
   onBand: (index: number, band: Partial<EqBand>) => void;
 }) {
   const box = useRef<HTMLDivElement | null>(null);
+  const clipId = `eq-clip-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
   const svg = useRef<SVGSVGElement | null>(null);
   const [width, setWidth] = useState(0);
   const pointers = useRef(new Map<number, Point>());
@@ -211,13 +213,10 @@ function EqCurve({
     const index = hitAt(p, event.pointerType);
     if (index < 0) return;
     event.preventDefault();
+    // One gesture: selecting (and switching on) a point also starts dragging it.
     onSelect(index);
-    const band = bands[index];
+    if (!bands[index].on) onBand(index, { on: true });
     const point = points[index];
-    if (!band.on) {
-      onBand(index, { on: true });
-      return;
-    }
     if (point) drag.current = { pointer: event.pointerId, index, x: point.x, y: point.y, px: p.x, py: p.y };
   };
 
@@ -299,7 +298,7 @@ function EqCurve({
   for (let i = 0; i <= steps && width; i++) {
     const f = fmin * Math.pow(fmax / fmin, i / steps);
     const db = sections.length ? magnitudeDb(sections, f, rate) : 0;
-    curve += `${i ? "L" : "M"}${x(f).toFixed(1)},${dbToY(db, HEIGHT).toFixed(1)}`;
+    curve += `${i ? "L" : "M"}${x(f).toFixed(1)},${dbToYOpen(db, HEIGHT).toFixed(1)}`;
   }
   const active = bands[selected];
   let selectedArea = "";
@@ -309,7 +308,7 @@ function EqCurve({
     selectedArea = `M0,${zero}`;
     for (let i = 0; i <= steps; i++) {
       const f = fmin * Math.pow(fmax / fmin, i / steps);
-      selectedArea += `L${x(f).toFixed(1)},${dbToY(magnitudeDb(own, f, rate), HEIGHT).toFixed(1)}`;
+      selectedArea += `L${x(f).toFixed(1)},${dbToYOpen(magnitudeDb(own, f, rate), HEIGHT).toFixed(1)}`;
     }
     selectedArea += `L${width},${zero}Z`;
   }
@@ -329,7 +328,7 @@ function EqCurve({
         role="application"
         aria-roledescription="EQ curve"
         aria-label={
-          `EQ curve of ${name}. ${active ? describe(active, selected) : ""}. ` +
+          `Equalizer curve of ${name}. ${active ? describe(active, selected) : ""}. ` +
           "Keys 1 to 8 select a band, Space switches it, arrows change frequency and gain, Page Up and Page Down change Q, Shift for fine steps."
         }
         data-testid="eq-curve"
@@ -337,6 +336,7 @@ function EqCurve({
         onPointerMove={onPointerMove}
         onPointerUp={onPointerEnd}
         onPointerCancel={onPointerEnd}
+        onLostPointerCapture={onPointerEnd}
         onDoubleClick={onDoubleClick}
         onKeyDown={onKeyDown}
       >
@@ -351,8 +351,16 @@ function EqCurve({
         {[-12, 0, 12].map((db) => (
           <line key={db} className="mix-eq-grid" x1={0} x2={width} y1={dbToY(db, HEIGHT)} y2={dbToY(db, HEIGHT)} />
         ))}
-        {selectedArea && <path className="mix-eq-band-area" d={selectedArea} />}
-        <path className="mix-eq-line" d={curve} />
+        <defs>
+          <clipPath id={clipId}>
+            <rect x={0} y={0} width={width} height={HEIGHT} />
+          </clipPath>
+        </defs>
+        {/* Cuts and notches leave the box instead of running along its edge. */}
+        <g clipPath={`url(#${clipId})`}>
+          {selectedArea && <path className="mix-eq-band-area" d={selectedArea} />}
+          <path className="mix-eq-line" d={curve} data-testid="eq-line" />
+        </g>
         {bands.map((band, index) => {
           const point = points[index];
           if (!point) return null;
@@ -393,7 +401,8 @@ export function EqEditor({
   player: RefObject<MixPlayer | undefined>;
   trackId: string;
   playing: boolean;
-  onChange: (bands: EqBand[]) => void;
+  // Updaters see the latest bands, so quick successive edits never undo each other.
+  onChange: (update: (bands: EqBand[]) => EqBand[]) => void;
   onToggle: (on: boolean) => void;
 }) {
   const [selected, setSelected] = useState(() =>
@@ -402,23 +411,24 @@ export function EqEditor({
       bands.findIndex((band) => band.on),
     ),
   );
-  const update = (index: number, band: Partial<EqBand>) => onChange(bands.map((b, i) => (i === index ? { ...b, ...band } : b)));
+  const update = (index: number, band: Partial<EqBand>) =>
+    onChange((current) => current.map((b, i) => (i === index ? { ...b, ...band } : b)));
   return (
-    <section className="mix-editor-section mix-eq" aria-label={`EQ of ${name}`}>
+    <section className="mix-editor-section mix-eq" aria-label={`Equalizer of ${name}`}>
       <div className="mix-editor-head">
-        <h4>EQ Eight</h4>
+        <h4>Equalizer</h4>
         <button
           type="button"
           className={`mix-insert mix-toggle ${eqOn ? "mix-on" : ""}`}
           aria-pressed={eqOn}
-          aria-label="EQ on"
-          title="Bypass the whole EQ"
+          aria-label={`Equalizer of ${name} on`}
+          title="Bypass the whole equalizer"
           onClick={() => onToggle(!eqOn)}
         >
           {eqOn ? "On" : "Off"}
         </button>
-        <button type="button" className="button-text" onClick={() => onChange(bands.map((_, i) => defaultBand(i)))}>
-          Reset EQ
+        <button type="button" className="button-text" onClick={() => onChange((current) => current.map((_, i) => defaultBand(i)))}>
+          Reset
         </button>
       </div>
       <EqCurve
